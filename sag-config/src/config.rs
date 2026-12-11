@@ -825,10 +825,10 @@ impl GatewayConfig {
             warnings.push(format!(
                 "routes[{idx}] (model='*'): wildcard route should be the last route",
             ));
-            for after_idx in (idx + 1)..self.routes.len() {
+            for (after_idx, route) in self.routes.iter().enumerate().skip(idx + 1) {
                 warnings.push(format!(
                     "routes[{after_idx}] (model='{}'): unreachable because wildcard route at index {idx} precedes it",
-                    self.routes[after_idx].model_name
+                    route.model_name
                 ));
             }
         }

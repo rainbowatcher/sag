@@ -132,14 +132,9 @@ pub(crate) fn is_empty_non_stream_response(r: &ChatCompletionResponse) -> bool {
     if u.prompt_tokens == 0 {
         return false;
     }
-    let has_content = r
-        .choices
+    !r.choices
         .iter()
-        .any(|c| choice_has_message_content(&c.message));
-    if has_content {
-        return false;
-    }
-    true
+        .any(|c| choice_has_message_content(&c.message))
 }
 
 /// Whether a single IR output item carries real content.
