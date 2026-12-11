@@ -14,6 +14,7 @@
 - `just build` — 构建 release
 - `just test-rust` — 仅 Rust **全量**测试（无参数时默认 `--tests`，跳过 doc test；另外固定再跑一遍 `-p sag-gateway --features embed-ui`，故需要 `sag-ui/dist/`）
 - `just test-rust --doc` — 仅文档测试
+- `just test-rust-nextest` — **可选**的本地全量 Rust 提速路径：用 nextest 跑与 `just test-rust` 相同的两条通路（默认特性 + `-p sag-gateway --features embed-ui`），同样跳过 doc test；不参与 `just verify` / pre-commit / CI。需自备工具（`cargo install cargo-nextest --locked --version 0.9.152`，实测版本，不强制对齐），recipe 不会自动安装；未装时 `cargo nextest` 直接报 `error: no such command: nextest`（exit 101）。
 - `just test-crate sag-config` — 单个 crate 的**全部**测试（包级，含 doc test）
 - `just clippy` — 仅 clippy
 - `just run` / `just run-release` — 以 debug / release 模式运行网关（经 `scripts/dev_env.py` 注入 `.dev/xdg/` 的 `XDG_*` 覆盖，不碰生产数据）
@@ -36,6 +37,7 @@
   - 特性门控的网关用例必须显式开特性：`cargo test -p sag-gateway --features embed-ui --bin sag ui_routes::tests`（需先 `just ui-build` 产出 `sag-ui/dist/`）
 - `just test-rust -p …` **不是**聚焦入口：`justfile` 的 `test-rust` 固定跑两条 `cargo test`，你的参数会原样追加到第二条 `-p sag-gateway --features embed-ui` 上（如 `just test-rust -p sag-config` 会连网关一起跑），用 `cargo test` 直接过滤。
 - `just test-crate <crate>` 是包级入口（`cargo test -p <crate>`，跑该包所有 target 含 doc test）：适合单 crate 收尾，不适合单测级迭代。
+- `just test-rust-nextest` 是**可选**的本地全量提速入口（nextest，本机实测全量约 4.4s vs `cargo test` 约 16.7s，1938 tests / 34 binaries）：范围与 `just test-rust` 完全一致（默认特性 + `embed-ui` 两条，跳过 doc test），因而不接受参数——过滤会静默缩小范围，需要聚焦就直调 `cargo nextest run -p … -- <过滤>`。它不属于 `just verify` / pre-commit / CI，缺失 nextest 时不做回退；先 `just ui-build` 才能跑 `embed-ui` 那条（读 `sag-ui/dist/`），且 `--workspace` 不可省（本 workspace 无默认成员，否则选中 0 个包而安静通过）。
 - **按依赖面扩大范围**：改动共享层（`sag-core` / `sag-config` / IR、trait、公开签名）时，把受影响的下游 crate 一并聚焦测（如改 `sag-dispatch` 后补 `cargo test -p sag-router`），再决定是否升全量。
 - **别把零测试当通过**：过滤串写错时 cargo 仍 exit 0 并打 `0 passed; 0 filtered out`。先用 `cargo test -p <crate> --lib <过滤> -- --list` 确认命中数（如 `28 tests, 0 benchmarks`）。
 - **集成阶段 / 准备提交时**才跑全量：`just verify`（fmt-check + lint + Rust/前端/scripts 测试），或单轨 `just verify-rust` / `just verify-ui`；提交门禁由 pre-commit hook 复查同三条轨（见「重要规则 → Git」），不需要手工先跑一遍。

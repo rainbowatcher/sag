@@ -51,6 +51,17 @@ test-rust *args:
     cargo test --no-fail-fast {{ if args == "" { "--tests" } else { args } }}
     cargo test -p sag-gateway --features embed-ui --no-fail-fast {{ if args == "" { "--tests" } else { args } }}
 
+# 可选本地提速：nextest 跑与 `test-rust` 相同的两条全量通路，不进 `just verify` / pre-commit / CI。
+# 刻意不接受参数 —— 过滤条件会静默缩小范围。`--workspace` 不可省：本 workspace 无
+# 默认成员，省略时 nextest 会选中 0 个包并安静通过（`--no-tests fail` 兜住空清单）。
+# `embed-ui` 那条读 `sag-ui/dist/`，没跑过 `just ui-build`（或 `just build-test`）时先构建 UI。
+# 工具需自备，本 recipe 不自动安装、不强制版本：
+#   cargo install cargo-nextest --locked --version 0.9.152   # 实测版本
+# 未装时 `cargo nextest` 直接报 `error: no such command: nextest`（exit 101）。
+test-rust-nextest:
+    cargo nextest run --workspace --tests --no-fail-fast --retries 0 --no-tests fail --status-level fail
+    cargo nextest run -p sag-gateway --features embed-ui --tests --no-fail-fast --retries 0 --no-tests fail --status-level fail
+
 # 运行前端测试
 ui-test:
     pnpm -C sag-ui run test
