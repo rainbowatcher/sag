@@ -522,7 +522,8 @@ pub enum InputItem {
     WebSearchCall(WebSearchCallItem),
     ToolSearchCall(ToolSearchCallItem),
     ToolSearchOutput(ToolSearchOutputItem),
-    Reasoning(ReasoningItem),
+    /// Request-side wrapper keeps the parsed JSON object for exact replay.
+    Reasoning(ReasoningInputItem),
     Compaction(CompactionItem),
     CompactionTrigger(CompactionTriggerItem),
     ImageGenerationCall(ImageGenerationCallItem),
@@ -556,7 +557,7 @@ type_tagged_union!(InputItem, "message", {
     "web_search_call" => WebSearchCall: WebSearchCallItem,
     "tool_search_call" => ToolSearchCall: ToolSearchCallItem,
     "tool_search_output" => ToolSearchOutput: ToolSearchOutputItem,
-    "reasoning" => Reasoning: ReasoningItem,
+    "reasoning" => Reasoning: ReasoningInputItem,
     "compaction" => Compaction: CompactionItem,
     "compaction_trigger" => CompactionTrigger: CompactionTriggerItem,
     "image_generation_call" => ImageGenerationCall: ImageGenerationCallItem,
@@ -964,6 +965,37 @@ pub struct ReasoningItem {
     pub status: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Request-only `reasoning` input item: typed view **plus** the parsed JSON
+/// object exactly as sent.
+///
+/// [`ReasoningItem`] 的 `skip_serializing_if` 字段会把显式 `null` 归一成
+/// “缺省”；请求回放不能这样。包装类型保留原始 [`Value`]（未知字段、
+/// 显式 `null`、未来形状）并原样序列化。输出 DTO 仍是纯 typed。
+#[derive(Debug, Clone)]
+pub struct ReasoningInputItem {
+    /// Typed view, used for the readable-text projection.
+    pub item: ReasoningItem,
+    /// Parsed JSON object of the request item (not the raw bytes).
+    pub raw: Value,
+}
+
+impl Serialize for ReasoningInputItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReasoningInputItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let item = serde_json::from_value(raw.clone()).map_err(serde::de::Error::custom)?;
+        Ok(Self { item, raw })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

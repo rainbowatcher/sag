@@ -15,7 +15,8 @@
 //!    client-visible byte stream
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     body::Body,
@@ -29,6 +30,7 @@ use sag_config::{
 use sag_router::{AppState, DispatchRuntime, build_router, test_app_state};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
+use tracing_subscriber::fmt::MakeWriter;
 
 // ── mock upstream ─────────────────────────────────────────────────
 
@@ -110,6 +112,8 @@ struct ResponsesOverrideCfg {
     model_strip_fields: HashMap<String, Vec<String>>,
     target_extra: HashMap<String, serde_json::Value>,
     real_model: String,
+    privacy: Option<sag_config::PrivacyConfig>,
+    role_mappings: HashMap<String, String>,
 }
 
 async fn build_responses_native_state(
@@ -128,7 +132,7 @@ async fn build_responses_native_state(
         strip_fields: cfg.strip_fields,
         model_strip_fields: cfg.model_strip_fields,
         model_overrides: HashMap::new(),
-        role_mappings: HashMap::new(),
+        role_mappings: cfg.role_mappings,
         enabled_models: vec![],
         enabled: true,
         anthropic_cache_control: false,
@@ -151,6 +155,7 @@ async fn build_responses_native_state(
             api_keys: vec![key.to_string()],
         }),
         providers,
+        privacy: cfg.privacy.unwrap_or_default(),
         routes: vec![RouteConfig {
             session_ttl_secs: None,
             session_max_entries: None,
@@ -325,6 +330,8 @@ fn responses_full_cfg() -> ResponsesOverrideCfg {
         model_strip_fields,
         target_extra,
         real_model: "gpt-real".to_string(),
+        privacy: None,
+        role_mappings: HashMap::new(),
     }
 }
 
@@ -843,4 +850,492 @@ async fn responses_native_stream_usage_bypass_not_in_client_bytes() {
             "unexpected client frame type {ty}: {v}"
         );
     }
+}
+
+// ── Responses native: exact reasoning replay (JSON-level) ─────────
+
+/// The `reasoning` input item (encrypted content, empty summary, explicit
+/// `null` fields, unknown fields) must reach the native upstream in place,
+/// unchanged at the JSON level, with no fabricated empty assistant message —
+/// both non-stream and stream. Because the target is native Responses, the
+/// replay is successful and the CallLog must carry **no** replay loss.
+fn reasoning_replay_client_body(stream: bool) -> String {
+    serde_json::json!({
+        "model": "route-model",
+        "stream": stream,
+        "temperature": 0.1,
+        "user": "client-user",
+        "metadata": {"trace": "client-meta"},
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {
+                "type": "reasoning",
+                "id": null,
+                "status": null,
+                "summary": [],
+                "encrypted_content": "gAAAA-cipher-replay",
+                "future_field": {"nested": null}
+            },
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "done"}]}
+        ]
+    })
+    .to_string()
+}
+
+fn reasoning_replay_upstream_item() -> serde_json::Value {
+    serde_json::json!({
+        "type": "reasoning",
+        "id": null,
+        "status": null,
+        "summary": [],
+        "encrypted_content": "gAAAA-cipher-replay",
+        "future_field": {"nested": null}
+    })
+}
+
+async fn assert_no_replay_loss(state: &AppState) {
+    state.collector.flush().await;
+    let logs = state
+        .collector
+        .store()
+        .query_logs(sag_analytics::LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1, "one CallLog row per request");
+    assert!(
+        logs[0].loss_summary.is_none(),
+        "native replay must not report a loss: {:?}",
+        logs[0].loss_summary
+    );
+}
+
+#[tokio::test]
+async fn responses_native_reasoning_replays_exactly_non_stream() {
+    let expected = RESPONSES_OK.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let mut body_overrides = HashMap::new();
+    body_overrides.insert("temperature".to_string(), serde_json::json!(0.9));
+    let mut model_strip_fields = HashMap::new();
+    model_strip_fields.insert("gpt-real".to_string(), vec!["metadata".to_string()]);
+    let mut target_extra = HashMap::new();
+    target_extra.insert("seed".to_string(), serde_json::json!(42));
+    let cfg = ResponsesOverrideCfg {
+        body_overrides,
+        strip_fields: vec!["user".to_string()],
+        model_strip_fields,
+        target_extra,
+        real_model: "gpt-real".into(),
+        privacy: None,
+        role_mappings: HashMap::new(),
+    };
+    let state = build_responses_native_state(&base_url, "ov-key", cfg).await;
+    let observed = state.clone();
+    let app = build_router(state, DispatchRuntime::default());
+    let resp = app
+        .oneshot(responses_request(
+            &reasoning_replay_client_body(false),
+            "ov-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = req_rx.await.expect("request bytes");
+    let (request_line, body) = parse_upstream(&req);
+    assert!(
+        request_line.starts_with("POST /responses "),
+        "got {request_line}"
+    );
+    assert_eq!(body["model"], "gpt-real", "route alias must be rewritten");
+    // Override chain still applies on the replay fixture: body_overrides wins,
+    // strip_fields / model_strip_fields remove fields, target extra is merged.
+    assert_eq!(body["temperature"].as_f64(), Some(0.9), "body: {body}");
+    assert!(body.get("user").is_none(), "strip_fields must win: {body}");
+    assert!(
+        body.get("metadata").is_none(),
+        "model_strip_fields must win: {body}"
+    );
+    assert_eq!(body["seed"], serde_json::json!(42), "body: {body}");
+    let input = body["input"].as_array().expect("input array");
+    assert_eq!(input.len(), 3, "no extra empty assistant message: {body}");
+    assert_eq!(
+        input[1],
+        reasoning_replay_upstream_item(),
+        "reasoning item must replay JSON-exact in place: {body}"
+    );
+    assert!(
+        body.to_string().contains("gAAAA-cipher-replay"),
+        "ciphertext must survive on a native Responses target: {body}"
+    );
+    assert!(
+        !body
+            .to_string()
+            .contains(r#"{"type":"input_text","text":""}"#),
+        "no synthesized empty input_text part: {body}"
+    );
+
+    assert_no_replay_loss(&observed).await;
+}
+
+#[tokio::test]
+async fn responses_native_reasoning_replays_exactly_stream() {
+    let upstream_sse = concat!(
+        r#"data: {"type":"response.created","response":{"id":"r_r","object":"response","status":"in_progress","output":[]}}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":"ok"}"#,
+        "\n\n",
+        r#"data: {"type":"response.completed","response":{"id":"r_r","object":"response","status":"completed","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}"#,
+        "\n\n",
+    );
+    let expected = upstream_sse.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_sse(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let cfg = ResponsesOverrideCfg {
+        real_model: "gpt-real".into(),
+        ..Default::default()
+    };
+    let state = build_responses_native_state(&base_url, "ov-key", cfg).await;
+    let observed = state.clone();
+    let app = build_router(state, DispatchRuntime::default());
+    let resp = app
+        .oneshot(responses_request(
+            &reasoning_replay_client_body(true),
+            "ov-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = req_rx.await.expect("request bytes");
+    let (request_line, body) = parse_upstream(&req);
+    assert!(
+        request_line.starts_with("POST /responses "),
+        "got {request_line}"
+    );
+    assert_eq!(body["stream"], true);
+    let input = body["input"].as_array().expect("input array");
+    assert_eq!(input.len(), 3, "no extra empty assistant message: {body}");
+    assert_eq!(
+        input[1],
+        reasoning_replay_upstream_item(),
+        "reasoning item must replay JSON-exact in place: {body}"
+    );
+
+    // Drain the client stream so the terminal CallLog is written.
+    let _ = resp.into_body().collect().await.unwrap();
+    assert_no_replay_loss(&observed).await;
+}
+
+// ── Responses native: sidecar-only privacy scan ──────────────────
+
+const PRIVACY_EMAIL: &str = "sidecar-only@example.com";
+
+fn reasoning_privacy_client_body() -> String {
+    serde_json::json!({
+        "model": "route-model",
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "gAAAA-cipher-privacy",
+                "future_field": {"note": PRIVACY_EMAIL}
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn privacy_config(mode: sag_config::PrivacyMode) -> Option<sag_config::PrivacyConfig> {
+    Some(sag_config::PrivacyConfig {
+        enabled: true,
+        mode,
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn responses_native_privacy_masks_sidecar_only_field() {
+    let expected = RESPONSES_OK.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let cfg = ResponsesOverrideCfg {
+        real_model: "gpt-real".into(),
+        privacy: privacy_config(sag_config::PrivacyMode::Mask),
+        ..Default::default()
+    };
+    let state = build_responses_native_state(&base_url, "ov-key", cfg).await;
+    let app = build_router(state, DispatchRuntime::default());
+    let resp = app
+        .oneshot(responses_request(
+            &reasoning_privacy_client_body(),
+            "ov-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = req_rx.await.expect("request bytes");
+    let (_, body) = parse_upstream(&req);
+    let item = &body["input"][1];
+    let note = item["future_field"]["note"]
+        .as_str()
+        .unwrap_or_else(|| panic!("note must stay a string: {body}"));
+    assert!(
+        note.starts_with("[[EMAIL_") && note.ends_with("]]"),
+        "IR-only sidecar field must be masked even when the Chat view is clean: {body}"
+    );
+    assert_eq!(
+        item["encrypted_content"],
+        serde_json::json!("gAAAA-cipher-privacy"),
+        "recognized ciphertext stays opaque: {body}"
+    );
+    assert!(
+        !body.to_string().contains(PRIVACY_EMAIL),
+        "plaintext must not reach the native upstream: {body}"
+    );
+}
+
+#[tokio::test]
+async fn responses_native_privacy_blocks_sidecar_only_field() {
+    let expected = RESPONSES_OK.to_string();
+    let (base_url, mut req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let cfg = ResponsesOverrideCfg {
+        real_model: "gpt-real".into(),
+        privacy: privacy_config(sag_config::PrivacyMode::Block),
+        ..Default::default()
+    };
+    let state = build_responses_native_state(&base_url, "ov-key", cfg).await;
+    let app = build_router(state, DispatchRuntime::default());
+    let resp = app
+        .oneshot(responses_request(
+            &reasoning_privacy_client_body(),
+            "ov-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "IR-only PII must block even when the Chat view is clean"
+    );
+    let body: serde_json::Value = {
+        use http_body_util::BodyExt;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    assert_eq!(body["error"]["code"], "privacy_violation");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("email=1"), "message: {message}");
+    assert!(!message.contains(PRIVACY_EMAIL), "message: {message}");
+    assert!(
+        req_rx.try_recv().is_err(),
+        "blocked request must never reach the upstream"
+    );
+}
+
+/// Minimal log writer: proves the warn-mode IR-only hit is reported without
+/// changing the forwarded body.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+    }
+}
+
+impl Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn responses_native_privacy_warns_on_sidecar_only_field() {
+    let expected = RESPONSES_OK.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let cfg = ResponsesOverrideCfg {
+        real_model: "gpt-real".into(),
+        privacy: privacy_config(sag_config::PrivacyMode::Warn),
+        ..Default::default()
+    };
+    let state = build_responses_native_state(&base_url, "ov-key", cfg).await;
+    let app = build_router(state, DispatchRuntime::default());
+
+    let capture = LogCapture::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish(),
+    );
+    let resp = app
+        .oneshot(responses_request(
+            &reasoning_privacy_client_body(),
+            "ov-key",
+        ))
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let logs = capture.text();
+    assert!(
+        logs.contains("privacy: sensitive values detected"),
+        "warn mode must report the IR-only hit: {logs}"
+    );
+    assert!(
+        logs.contains("email=1"),
+        "warn must carry the detector count: {logs}"
+    );
+    assert!(
+        !logs.contains(PRIVACY_EMAIL),
+        "warn log must never contain the plaintext: {logs}"
+    );
+
+    let req = req_rx.await.expect("request bytes");
+    let (_, body) = parse_upstream(&req);
+    assert!(
+        body.to_string().contains(PRIVACY_EMAIL),
+        "warn mode forwards the request unchanged: {body}"
+    );
+    assert!(
+        body.to_string().contains("gAAAA-cipher-privacy"),
+        "ciphertext is still opaque in warn mode: {body}"
+    );
+}
+
+/// Existing native Responses role_mappings can turn the encoded assistant
+/// message into a non-assistant role. An assistant refusal part is invalid
+/// there, so the mapping path restores the pre-change readable text shape:
+/// text-only output becomes a scalar, not an output-only part list.
+#[tokio::test]
+async fn responses_native_role_mapping_demotes_assistant_refusal_parts() {
+    let expected = RESPONSES_OK.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let mut role_mappings = HashMap::new();
+    role_mappings.insert("assistant".to_string(), "user".to_string());
+    let cfg = ResponsesOverrideCfg {
+        real_model: "gpt-real".into(),
+        role_mappings,
+        ..Default::default()
+    };
+    let state = build_responses_native_state(&base_url, "ov-key", cfg).await;
+    let app = build_router(state, DispatchRuntime::default());
+    let opaque_reasoning = serde_json::json!({
+        "type": "reasoning",
+        "role": "assistant",
+        "summary": [],
+        "encrypted_content": "gAAAA-opaque-metadata",
+        "content": [{"type": "refusal", "refusal": "note"}],
+        "future_field": {"nested": null}
+    });
+    let body = serde_json::json!({
+        "model": "route-model",
+        "input": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "visible"},
+                    {"type": "refusal", "refusal": "cannot help"}
+                ]
+            },
+            opaque_reasoning.clone()
+        ]
+    })
+    .to_string();
+    let resp = app
+        .oneshot(responses_request(&body, "ov-key"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = req_rx.await.expect("request bytes");
+    let (_, upstream) = parse_upstream(&req);
+    let input = upstream["input"].as_array().expect("input array");
+    assert_eq!(input.len(), 2, "body: {upstream}");
+
+    // The EasyInputMessage is the only item touched by role_mappings.
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(
+        input[0]["content"],
+        serde_json::json!("visiblecannot help"),
+        "refusal-bearing text-only list must demote to scalar text: {upstream}"
+    );
+    assert!(
+        !input[0].to_string().contains(r#""type":"output_text""#),
+        "no assistant-only text part may survive role mapping: {upstream}"
+    );
+    assert!(
+        !input[0].to_string().contains(r#""type":"refusal""#),
+        "no refusal part may survive role mapping: {upstream}"
+    );
+
+    // Opaque reasoning replay data is not a message: role, content shape,
+    // ciphertext and unknown fields must survive parsed-JSON-identical.
+    assert_eq!(
+        input[1], opaque_reasoning,
+        "reasoning item must not be role-mapped or demoted: {upstream}"
+    );
+    assert_eq!(input[1]["role"], "assistant");
 }

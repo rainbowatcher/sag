@@ -442,6 +442,22 @@ fn reasoning_text(item: &ReasoningItem) -> String {
     text
 }
 
+/// [`reasoning_text`] over the parsed request JSON, for `reasoning` shapes the
+/// typed DTO cannot model (e.g. a non-array `summary`).
+fn reasoning_text_value(item: &Value) -> String {
+    let mut text = String::new();
+    for key in ["summary", "content"] {
+        if let Some(parts) = item.get(key).and_then(Value::as_array) {
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    text
+}
+
 /// Validate a `tools[]` entry. M8: `type:"function"`, `type:"web_search"`
 /// and the `web_search_preview*` family are supported; everything else
 /// (`hosted` / `custom` / `file_search` / unknown) is rejected (422).
@@ -471,6 +487,7 @@ fn tool_reject(t: &Value) -> Option<AppError> {
 fn decode_content_part(
     part: &Value,
     path: &str,
+    role: &IrRole,
     loss: &mut sag_core::LossInventory,
 ) -> IrContentBlock {
     match part.get("type").and_then(|t| t.as_str()).unwrap_or("") {
@@ -481,14 +498,24 @@ fn decode_content_part(
                 .unwrap_or("")
                 .to_string(),
         },
-        "refusal" => IrContentBlock::Text {
-            text: part
+        // Only an assistant output message may carry `refusal` as a distinct
+        // part (input messages / instructions accept role-appropriate text).
+        // Other roles keep the prior text normalization so a tolerated
+        // non-assistant refusal never reaches the upstream as an invalid
+        // output-only part (and system lifting still sees `Text`).
+        "refusal" => {
+            let text = part
                 .get("refusal")
                 .or_else(|| part.get("text"))
                 .and_then(|t| t.as_str())
                 .unwrap_or("")
-                .to_string(),
-        },
+                .to_string();
+            if *role == IrRole::Assistant {
+                IrContentBlock::Refusal { text }
+            } else {
+                IrContentBlock::Text { text }
+            }
+        }
         "input_image" | "image" => IrContentBlock::Image { data: part.clone() },
         "input_file" | "file" => IrContentBlock::Document { data: part.clone() },
         "input_audio" | "audio" => IrContentBlock::Audio { data: part.clone() },
@@ -515,6 +542,7 @@ fn decode_content_part(
 fn decode_input_part(
     part: &InputContentPart,
     path: &str,
+    role: &IrRole,
     loss: &mut sag_core::LossInventory,
 ) -> IrContentBlock {
     match part {
@@ -524,7 +552,7 @@ fn decode_input_part(
         // Media parts are forwarded verbatim as IR payloads; the shape-based
         // mapper keeps working on their serialized form.
         InputContentPart::Image(_) | InputContentPart::File(_) | InputContentPart::Unknown(_) => {
-            decode_content_part(&to_value_or_null(part), path, loss)
+            decode_content_part(&to_value_or_null(part), path, role, loss)
         }
     }
 }
@@ -600,7 +628,7 @@ impl ResponsesCodec {
                 MessageContent::Text(text) => vec![IrContentBlock::Text { text: text.clone() }],
                 MessageContent::Parts(parts) => parts
                     .iter()
-                    .map(|part| decode_input_part(part, "instructions", &mut loss))
+                    .map(|part| decode_input_part(part, "instructions", &IrRole::System, &mut loss))
                     .collect(),
                 MessageContent::Unknown(other) => {
                     loss.push_loss(
@@ -619,6 +647,7 @@ impl ResponsesCodec {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 raw: Map::new(),
+                native_responses_reasoning: Vec::new(),
             });
         }
 
@@ -633,6 +662,7 @@ impl ResponsesCodec {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     raw: Map::new(),
+                    native_responses_reasoning: Vec::new(),
                 });
             }
             Some(ResponsesInput::Items(items)) => {
@@ -2161,7 +2191,7 @@ fn decode_input_item(
                     .iter()
                     .enumerate()
                     .map(|(pi, part)| {
-                        decode_input_part(part, &format!("input[{ii}].content[{pi}]"), loss)
+                        decode_input_part(part, &format!("input[{ii}].content[{pi}]"), &role, loss)
                     })
                     .collect(),
                 Some(MessageContent::Unknown(other)) => {
@@ -2181,6 +2211,7 @@ fn decode_input_item(
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 raw,
+                native_responses_reasoning: Vec::new(),
             });
         }
         InputItem::FunctionCallOutput(item) => {
@@ -2226,6 +2257,7 @@ fn decode_input_item(
                 tool_call_id: Some(item.call_id.clone()),
                 tool_calls: Vec::new(),
                 raw,
+                native_responses_reasoning: Vec::new(),
             });
         }
         InputItem::FunctionCall(item) => {
@@ -2245,14 +2277,48 @@ fn decode_input_item(
                     index: Some(0),
                 }],
                 raw,
+                native_responses_reasoning: Vec::new(),
             });
         }
         InputItem::Reasoning(item) => {
+            // Native Responses replay fidelity (B+A): keep the parsed JSON
+            // object exactly as sent (explicit `null`, unknown/future fields
+            // included) and only derive a readable text projection when the
+            // item actually carries text. An `encrypted_content`-only item
+            // (empty `summary`) therefore yields no content blocks — it must
+            // not become an empty fallback assistant message on foreign
+            // targets.
+            let text = reasoning_text(&item.item);
+            let content = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![IrContentBlock::Reasoning { text }]
+            };
             messages.push(IrMessage {
                 role: IrRole::Assistant,
-                content: vec![IrContentBlock::Reasoning {
-                    text: reasoning_text(item),
-                }],
+                content,
+                native_responses_reasoning: vec![item.raw.clone()],
+                ..Default::default()
+            });
+        }
+        // A `reasoning` item the typed view cannot model (e.g. a non-array
+        // `summary`) still replays its JSON object verbatim instead of being
+        // dropped into a loss entry whose value snapshot would expose the
+        // ciphertext.
+        InputItem::Unknown(Value::Object(obj))
+            if obj.get("type").and_then(Value::as_str) == Some("reasoning") =>
+        {
+            let raw = Value::Object(obj.clone());
+            let text = reasoning_text_value(&raw);
+            let content = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![IrContentBlock::Reasoning { text }]
+            };
+            messages.push(IrMessage {
+                role: IrRole::Assistant,
+                content,
+                native_responses_reasoning: vec![raw],
                 ..Default::default()
             });
         }
@@ -2292,6 +2358,21 @@ fn encode_input_items(
 ) -> Vec<InputItem> {
     let mut out = Vec::new();
     for (mi, msg) in chat_msgs.iter().enumerate() {
+        // Native Responses replay: emit the parsed `reasoning` JSON object(s)
+        // in their original history position. JSON-level fidelity: an explicit
+        // `null`, `summary: []`, `id` / `status`, `encrypted_content` and
+        // unknown fields survive (key order / number formatting do not). Only
+        // privacy masking may rewrite readable text.
+        for item in &msg.native_responses_reasoning {
+            out.push(item.clone());
+        }
+        // A message whose only payload is the readable text projection of
+        // those native items (decode's observed shape: one reasoning item per
+        // assistant message, no residual content) was already replayed
+        // exactly — skip it instead of duplicating it as an assistant message.
+        if msg.is_native_reasoning_projection() {
+            continue;
+        }
         match msg.role {
             IrRole::Tool => {
                 let call_id = msg.tool_call_id.clone().unwrap_or_default();
@@ -2348,22 +2429,24 @@ fn encode_input_items(
                     }
                     out.push(Value::Object(item));
                 }
-                // Reasoning blocks → reasoning item.
-                for b in &msg.content {
-                    if let IrContentBlock::Reasoning { text } = b {
-                        out.push(json!({
-                            "type": "reasoning",
-                            "summary": [{"type": "summary_text", "text": text}],
-                        }));
+                // Projected Reasoning blocks → synthesized reasoning item
+                // (only when there is no exact native item to replay).
+                if msg.native_responses_reasoning.is_empty() {
+                    for b in &msg.content {
+                        if let IrContentBlock::Reasoning { text } = b {
+                            out.push(json!({
+                                "type": "reasoning",
+                                "summary": [{"type": "summary_text", "text": text}],
+                            }));
+                        }
                     }
                 }
             }
-            IrRole::System => {
+            _ => {
                 // System messages are lifted to `instructions` by the caller;
                 // any residual system message becomes a plain message.
                 out.push(encode_message_item(msg, mi, loss));
             }
-            _ => out.push(encode_message_item(msg, mi, loss)),
         }
     }
     out.into_iter().map(input_item_from_value).collect()
@@ -2380,10 +2463,19 @@ fn encode_message_item(
         IrRole::Developer => "developer",
         _ => "user",
     };
+    // Responses content parts are role-specific: an assistant output message
+    // carries `output_text` / `refusal`, every other role carries
+    // `input_text`. Synthesizing `input_text` on an assistant message is
+    // rejected by the official API.
+    let text_part_type = if msg.role == IrRole::Assistant {
+        "output_text"
+    } else {
+        "input_text"
+    };
     let mut parts: Vec<Value> = Vec::new();
     // Text blocks are accumulated instead of pushed: a pure-text message
     // encodes as a scalar `content` string, and a mixed one re-emits the
-    // accumulated text as the leading `input_text` part.
+    // accumulated text as the leading role-correct text part.
     let mut text_only = String::new();
     let mut has_non_text = false;
     for (bi, b) in msg.content.iter().enumerate() {
@@ -2393,7 +2485,10 @@ fn encode_message_item(
             }
             IrContentBlock::Reasoning { text } => {
                 has_non_text = true;
-                parts.push(json!({"type": "output_text", "text": text}));
+                // No empty synthesized text part.
+                if !text.is_empty() {
+                    parts.push(json!({"type": text_part_type, "text": text}));
+                }
             }
             IrContentBlock::Image { data } => {
                 has_non_text = true;
@@ -2423,6 +2518,10 @@ fn encode_message_item(
                 has_non_text = true;
                 parts.push(data.clone());
             }
+            IrContentBlock::Refusal { text } => {
+                has_non_text = true;
+                parts.push(json!({"type": "refusal", "refusal": text}));
+            }
             IrContentBlock::Raw(v) => {
                 has_non_text = true;
                 parts.push(v.clone());
@@ -2447,10 +2546,16 @@ fn encode_message_item(
         // Scalar string (empty string is legal for EasyInputMessage;
         // InputMessageContentList is "one or many" so `[]` is not).
         item.insert("content".into(), json!(text_only));
+    } else if parts.is_empty() && text_only.is_empty() {
+        // Nothing representable left (e.g. an empty reasoning projection with
+        // no native item). Keep a legal scalar rather than an empty list.
+        item.insert("content".into(), json!(""));
     } else {
-        // Mixed media: InputMessageContentList. Always include an input_text
-        // part so the list carries a `text` field.
-        parts.insert(0, json!({"type": "input_text", "text": text_only}));
+        // Mixed media: InputMessageContentList. Only add the text part when
+        // there is actual text — never an empty leading placeholder.
+        if !text_only.is_empty() {
+            parts.insert(0, json!({"type": text_part_type, "text": text_only}));
+        }
         item.insert("content".into(), Value::Array(parts));
     }
     for (k, v) in &msg.raw {
@@ -2636,6 +2741,7 @@ fn absorb_response(body: &mut ResponsesResponse, key: &str, value: &Value) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{AnthropicMessagesCodec, ChatCompletionsCodec};
 
     /// Typed request body from a JSON fixture (the handler parses before the
     /// codec runs, so tests mirror that order).
@@ -2756,6 +2862,313 @@ mod tests {
         assert!(
             matches!(&ir.messages[0].content[0], IrContentBlock::Text { text } if text == "hello")
         );
+    }
+
+    // ── native Responses reasoning replay (B+A) ─────────────────
+
+    /// An `encrypted_content`-only reasoning item (empty summary) must replay
+    /// JSON-level-exact in its history position and must not fabricate an
+    /// empty assistant message on the way out.
+    #[test]
+    fn reasoning_item_with_ciphertext_replays_exactly_without_fallback_message() {
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "status": "completed",
+            "summary": [],
+            "encrypted_content": "gAAAA-cipher",
+            "future_field": {"nested": null},
+        });
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                reasoning.clone(),
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "done"}]}
+            ]
+        });
+        let ir = decode(body);
+        assert!(ir.loss.is_empty(), "loss: {:?}", ir.loss);
+        assert_eq!(ir.messages.len(), 3);
+        assert!(
+            ir.messages[1].content.is_empty(),
+            "encrypted-only item must not create an empty text projection"
+        );
+        assert_eq!(ir.messages[1].native_responses_reasoning, vec![reasoning]);
+
+        let back = encode_request(&ir);
+        let input = back["input"].as_array().expect("input array");
+        assert_eq!(
+            input.len(),
+            3,
+            "user + exact reasoning + assistant; no extra empty message: {back}"
+        );
+        assert_eq!(input[1], reasoning_ciphertext_fixture(), "exact replay");
+        for item in input {
+            if item["type"] == "message" {
+                assert_ne!(
+                    item["content"],
+                    json!([{"type": "input_text", "text": ""}]),
+                    "no synthesized empty assistant placeholder: {back}"
+                );
+                assert!(
+                    !item["content"].as_array().is_some_and(|parts| parts
+                        .iter()
+                        .any(|p| { p["type"] == "input_text" && p["text"] == json!("") })),
+                    "no empty input_text part: {back}"
+                );
+            }
+        }
+        // A successful native roundtrip records no native-replay loss.
+        let (_, encode_loss) = ResponsesCodec::encode_request_with_loss(&ir, "m");
+        assert!(
+            encode_loss.is_empty(),
+            "native encode must not record a loss: {encode_loss:?}"
+        );
+        assert!(sag_core::summarize_losses(&[&ir.loss], 5).is_none());
+    }
+
+    /// A reasoning item with summary/content text keeps its readable text
+    /// projection for foreign protocols, but the Responses encode must emit
+    /// only the exact item — never a duplicate assistant message carrying the
+    /// same text as `output_text`.
+    #[test]
+    fn reasoning_summary_projection_is_not_reencoded_as_assistant_text() {
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_2",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": "thinking hard"}],
+            "content": [{"type": "reasoning_text", "text": "raw thought"}],
+            "encrypted_content": "cipher-2",
+            "unknown_extra": "keep-me",
+        });
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                reasoning.clone(),
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "answer"}]}
+            ]
+        });
+        let ir = decode(body);
+        assert!(
+            matches!(&ir.messages[1].content[..],
+                [IrContentBlock::Reasoning { text }] if text == "thinking hardraw thought"),
+            "readable projection feeds foreign protocols: {:?}",
+            ir.messages[1].content
+        );
+
+        let back = encode_request(&ir);
+        let input = back["input"].as_array().expect("input array");
+        assert_eq!(
+            input.len(),
+            3,
+            "reasoning + user + assistant, no duplicate projected message: {back}"
+        );
+        assert_eq!(input[1], reasoning, "unknown fields and ciphertext replay");
+    }
+
+    /// Explicit `null` on a modelled optional field must survive the replay:
+    /// the request-only wrapper keeps the parsed JSON object instead of the
+    /// normalizing typed re-serialization.
+    #[test]
+    fn reasoning_item_explicit_null_fields_survive_json_replay() {
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": null,
+            "status": null,
+            "summary": [],
+            "encrypted_content": "cipher-null",
+            "future_field": null,
+        });
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                reasoning.clone()
+            ]
+        });
+        let ir = decode(body);
+        assert!(ir.loss.is_empty(), "loss: {:?}", ir.loss);
+        assert_eq!(
+            ir.messages[1].native_responses_reasoning,
+            vec![reasoning.clone()]
+        );
+
+        let back = encode_request(&ir);
+        let input = back["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 2, "no extra empty assistant message: {back}");
+        assert_eq!(
+            input[1], reasoning,
+            "explicit null must not normalize to absent: {back}"
+        );
+    }
+
+    /// A `reasoning` object the typed DTO cannot model still replays verbatim
+    /// (no structural drop, and no loss entry that would snapshot ciphertext).
+    #[test]
+    fn unmodelled_reasoning_shape_replays_without_loss_snapshot() {
+        let reasoning = json!({
+            "type": "reasoning",
+            "summary": "not-an-array",
+            "encrypted_content": "cipher-shape"
+        });
+        let body = json!({
+            "model": "m",
+            "input": [reasoning.clone()]
+        });
+        let ir = decode(body);
+        assert!(
+            ir.loss.is_empty(),
+            "must not drop into a loss snapshot: {:?}",
+            ir.loss
+        );
+        assert_eq!(ir.messages.len(), 1);
+        assert_eq!(
+            ir.messages[0].native_responses_reasoning,
+            vec![reasoning.clone()]
+        );
+
+        let back = encode_request(&ir);
+        assert_eq!(back["input"][0], reasoning);
+    }
+
+    /// Role-aware mixed content from a **typed Responses request**: an
+    /// assistant output message may carry `output_text` + `refusal` as
+    /// separate parts. The refusal discriminator is preserved on the native
+    /// wire, projected to plain text for foreign protocols, and never
+    /// synthesized as an empty leading part.
+    #[test]
+    fn mixed_content_text_part_is_role_aware_and_never_an_empty_placeholder() {
+        let body = json!({
+            "model": "m",
+            "max_output_tokens": 64,
+            "instructions": [
+                {"type": "input_text", "text": "be brief"},
+                {"type": "refusal", "refusal": " no refusal"}
+            ],
+            "input": [
+                {"type": "message", "role": "system", "content": [
+                    {"type": "input_text", "text": "sys"},
+                    {"type": "refusal", "refusal": " sys refusal"}
+                ]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "visible"},
+                    {"type": "refusal", "refusal": "cannot help"}
+                ]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "refusal", "refusal": " user refusal"},
+                    {"type": "input_image", "image_url": "https://x/z.png"}
+                ]},
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": "dev"},
+                    {"type": "refusal", "refusal": " developer refusal"},
+                    {"type": "input_image", "image_url": "https://x/d.png"}
+                ]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_image", "image_url": "https://x/w.png"}
+                ]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "refusal", "refusal": "nope"}
+                ]}
+            ]
+        });
+        let ir = decode(body);
+        // Instructions + a system message keep the prior text normalization,
+        // so system lifting still sees `Text` (no loss).
+        assert!(
+            matches!(&ir.messages[0].content[1], IrContentBlock::Text { text } if text == " no refusal")
+        );
+        assert!(
+            matches!(&ir.messages[1].content[1], IrContentBlock::Text { text } if text == " sys refusal")
+        );
+        assert!(
+            matches!(
+                &ir.messages[2].content[1],
+                IrContentBlock::Refusal { text } if text == "cannot help"
+            ),
+            "assistant refusal must stay a distinct, representable block: {:?}",
+            ir.messages[2].content
+        );
+
+        let back = encode_request(&ir);
+        assert_eq!(
+            back["instructions"],
+            json!("be brief no refusalsys sys refusal"),
+            "both sets of refusal-bearing system text lift losslessly: {back}"
+        );
+        let input = back["input"].as_array().expect("input array");
+
+        let assistant_parts = input[0]["content"].as_array().expect("parts array");
+        assert_eq!(
+            assistant_parts[0],
+            json!({"type": "output_text", "text": "visible"}),
+            "assistant actual text must be output_text: {back}"
+        );
+        assert_eq!(
+            assistant_parts[1],
+            json!({"type": "refusal", "refusal": "cannot help"}),
+            "assistant refusal part must stay verbatim: {back}"
+        );
+
+        let user_parts = input[1]["content"].as_array().expect("parts array");
+        assert_eq!(
+            user_parts[0],
+            json!({"type": "input_text", "text": "look user refusal"}),
+            "user refusal must normalize to input_text: {back}"
+        );
+        assert_eq!(user_parts[1]["type"], "input_image");
+
+        let developer_parts = input[2]["content"].as_array().expect("parts array");
+        assert_eq!(
+            developer_parts[0],
+            json!({"type": "input_text", "text": "dev developer refusal"}),
+            "developer refusal must normalize to input_text: {back}"
+        );
+        assert_eq!(developer_parts[1]["type"], "input_image");
+
+        let media_only = input[3]["content"].as_array().expect("parts array");
+        assert_eq!(
+            media_only.len(),
+            1,
+            "no empty text part for media-only content: {back}"
+        );
+        assert_eq!(media_only[0]["type"], "input_image");
+
+        let refusal_only = input[4]["content"].as_array().expect("parts array");
+        assert_eq!(refusal_only.len(), 1, "no synthesized text part: {back}");
+        assert_eq!(refusal_only[0]["type"], "refusal");
+
+        // Foreign protocols get readable text, never a Responses-shaped
+        // `refusal` part.
+        let chat = serde_json::to_string(&ChatCompletionsCodec::encode_request(&ir)).unwrap();
+        assert!(chat.contains("cannot help"), "chat: {chat}");
+        assert!(!chat.contains(r#""type":"refusal""#), "chat: {chat}");
+
+        let anthropic =
+            serde_json::to_string(&AnthropicMessagesCodec::encode_request(&ir)).unwrap();
+        assert!(anthropic.contains("visible"), "anthropic: {anthropic}");
+        assert!(anthropic.contains("cannot help"), "anthropic: {anthropic}");
+        assert!(
+            !anthropic.contains(r#""type":"refusal""#),
+            "anthropic: {anthropic}"
+        );
+    }
+
+    /// Fixture helper: the exact reasoning JSON the first replay test decoded.
+    fn reasoning_ciphertext_fixture() -> Value {
+        json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "status": "completed",
+            "summary": [],
+            "encrypted_content": "gAAAA-cipher",
+            "future_field": {"nested": null},
+        })
     }
 
     #[test]

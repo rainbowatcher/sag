@@ -486,58 +486,95 @@ pub async fn dispatch_chat(ctx: DispatchCtx<'_>) -> Response<Body> {
         // The ingress request is borrowed immutably (route identity, session
         // key, analytics all read it), so the filter works on a copy.
         let mut candidate = request.clone();
+        let mut chat_hits: Vec<(String, usize)> = Vec::new();
+        let mut ir_hits: Vec<(String, usize)> = Vec::new();
+        let mut restore_map = PlaceholderMap::default();
+        let mut chat_masked = false;
+        let mut ir_masked = false;
+
         match engine.mask_request(&mut candidate) {
             PrivacyOutcome::Blocked(report) => {
                 tracing::warn!(hits = %render_hits(&report.hits), "privacy: request blocked");
                 return privacy_violation_response(&report.hits);
             }
             PrivacyOutcome::Masked(report) => {
-                tracing::info!(hits = %render_hits(&report.hits), "privacy: request masked");
-                // The IR is the encode source for translated lanes, so the
-                // placeholders must reach it too. Mask the IR **in place**:
-                // re-decoding it from the masked Chat request would rebuild
-                // the whole IR through the Chat codec and lose the ingress
-                // protocol's structure (`routes.rs` decodes Anthropic /
-                // Responses bodies directly) — `Reasoning` would be
-                // downgraded to `Text`, `ToolResult` split into `role: "tool"`
-                // messages, and the loss silent (the clone keeps `ir.loss`).
-                // `mask_ir` keeps every block variant and only rewrites text.
-                let mut masked_ir = match ir {
-                    Some(original) => original.clone(),
-                    // Direct test constructions pass `ir: None`; the fallback
-                    // decode below needs the same masked source.
-                    None => ChatCompletionsCodec::decode_request(&candidate),
-                };
-                // The IR is a **second** masking source, not a mirror of the
-                // Chat request: on the Anthropic / Responses ingresses the IR
-                // is decoded from the raw body, so it carries protocol-only
-                // fields (message `raw`, unknown top-level keys, `Reasoning`
-                // text) that the synthesized Chat request never held. Those
-                // placeholders exist only in `mask_ir`'s report, so the maps
-                // must be merged — otherwise a model echoing such a
-                // placeholder reaches the client unmasked. Only the maps are
-                // merged: `hits` stay as `mask_request` counted them, since
-                // both scans cover the shared text and merging would
-                // double-count it.
-                let mut restore_map = report.map;
-                if let PrivacyOutcome::Masked(ir_report) = engine.mask_ir(&mut masked_ir) {
-                    restore_map.extend(&ir_report.map);
-                }
-                privacy_ir = Some(masked_ir);
-                // The reverse map is only useful when the response is
-                // restored; `restore = false` forwards placeholders as-is.
-                if privacy_cfg.restore && !restore_map.is_empty() {
-                    privacy_map = Some(restore_map);
-                }
-                privacy_request = Some(candidate);
+                chat_masked = true;
+                chat_hits = report.hits;
+                restore_map = report.map;
             }
-            PrivacyOutcome::Detected(report) => {
+            PrivacyOutcome::Detected(report) => chat_hits = report.hits,
+            PrivacyOutcome::Clean => {}
+        }
+
+        // The IR is a **second** masking source, not a mirror of the Chat
+        // request: on the Anthropic / Responses ingresses the IR is decoded
+        // from the raw body, and the native Responses reasoning sidecar
+        // (`IrMessage::native_responses_reasoning`) is IR-only data the
+        // synthesized Chat projection never holds. Scan it for **every**
+        // enabled mode, independent of the Chat outcome — otherwise
+        // sidecar-only PII bypasses mask / block / warn entirely.
+        //
+        // Mask the IR **in place**: re-decoding it from the masked Chat
+        // request would rebuild the whole IR through the Chat codec and lose
+        // the ingress protocol's structure (`routes.rs` decodes Anthropic /
+        // Responses bodies directly) — `Reasoning` would be downgraded to
+        // `Text`, `ToolResult` split into `role: "tool"` messages, and the
+        // loss silent (the clone keeps `ir.loss`). `mask_ir` keeps every block
+        // variant and only rewrites text.
+        let mut masked_ir = match ir {
+            Some(original) => original.clone(),
+            // Direct test constructions pass `ir: None`; the fallback decode
+            // keeps the previous Chat-only source.
+            None => ChatCompletionsCodec::decode_request(&candidate),
+        };
+        match engine.mask_ir(&mut masked_ir) {
+            PrivacyOutcome::Blocked(report) => {
                 tracing::warn!(
                     hits = %render_hits(&report.hits),
-                    "privacy: sensitive values detected (warn mode, forwarded unchanged)"
+                    "privacy: request blocked (ir-only fields)"
                 );
+                return privacy_violation_response(&report.hits);
             }
+            PrivacyOutcome::Masked(report) => {
+                ir_masked = true;
+                ir_hits = report.hits;
+                // Placeholders from both views must be restored: the Chat
+                // map alone misses IR-only fields (and vice versa). Order is
+                // irrelevant (`PlaceholderMap::extend` uses `or_insert`, and
+                // the deterministic placeholder makes conflicts identical).
+                restore_map.extend(&report.map);
+            }
+            PrivacyOutcome::Detected(report) => ir_hits = report.hits,
             PrivacyOutcome::Clean => {}
+        }
+
+        // Counts are reported per view, never summed: both scans cover the
+        // shared message text, so a sum would double-count it. The Chat view
+        // keeps its existing count; IR-only fields surface in `ir_hits`.
+        if chat_masked || ir_masked {
+            tracing::info!(
+                hits = %render_hits(&chat_hits),
+                ir_hits = %render_hits(&ir_hits),
+                "privacy: request masked"
+            );
+        } else if !chat_hits.is_empty() || !ir_hits.is_empty() {
+            tracing::warn!(
+                hits = %render_hits(&chat_hits),
+                ir_hits = %render_hits(&ir_hits),
+                "privacy: sensitive values detected (warn mode, forwarded unchanged)"
+            );
+        }
+
+        if chat_masked || ir_masked {
+            privacy_ir = Some(masked_ir);
+            // The reverse map is only useful when the response is restored;
+            // `restore = false` forwards placeholders as-is.
+            if privacy_cfg.restore && !restore_map.is_empty() {
+                privacy_map = Some(restore_map);
+            }
+        }
+        if chat_masked {
+            privacy_request = Some(candidate);
         }
     }
     // Registry preview source: the **raw** (pre-masking) request and IR,
@@ -805,6 +842,30 @@ pub async fn dispatch_chat(ctx: DispatchCtx<'_>) -> Response<Body> {
                         // Capture the upstream start time immediately before the
                         // provider call so retry/circuit overhead is excluded.
                         let upstream_start = std::time::Instant::now();
+                        // Native-only Responses replay data (exact `reasoning`
+                        // items including `encrypted_content`) can only be
+                        // carried by a Responses target. Record the named loss
+                        // on the **actual** attempt: the synthetic Chat
+                        // projection built by `routes.rs` runs before the lane
+                        // is known and must not report it on a native route.
+                        // `value` is always `Value::Null` — never snapshot the
+                        // ciphertext into logs / `loss_summary`.
+                        if !use_responses {
+                            let replay_losses = ir.native_reasoning_replay_losses();
+                            if !replay_losses.is_empty() {
+                                tracing::warn!(
+                                    loss = ?replay_losses,
+                                    "native responses reasoning replay not representable by target"
+                                );
+                                if let Ok(mut acc) = encode_losses.lock() {
+                                    for e in replay_losses {
+                                        if !acc.entries.contains(&e) {
+                                            acc.entries.push(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if is_stream {
                             let s = if use_anthropic {
                                 let (body, loss) = AnthropicMessagesCodec::encode_request_with_loss(

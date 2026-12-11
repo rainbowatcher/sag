@@ -48,22 +48,6 @@ where
     (format!("http://{addr}"), rx)
 }
 
-async fn spawn_server<F, Fut>(handler: F) -> String
-where
-    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
-{
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 8192];
-        let _ = stream.read(&mut buf).await;
-        handler(stream).await;
-    });
-    format!("http://{addr}")
-}
-
 async fn respond_json(stream: &mut tokio::net::TcpStream, body: &str) {
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1227,8 +1211,11 @@ async fn cross_lane_fallback_native_responses_fail_then_chat_translated_ok() {
         "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
     }"#;
     let expected = chat_resp.to_string();
-    let base_url = spawn_server(move |mut stream| async move {
-        respond_json(&mut stream, &expected).await;
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
     })
     .await;
 
@@ -1320,9 +1307,25 @@ async fn cross_lane_fallback_native_responses_fail_then_chat_translated_ok() {
     }
     drop(cfg_read);
     let state = test_app_state(handle, Arc::new(tokio::sync::RwLock::new(registry))).await;
+    let observed = state.clone();
     let app = build_router(state, DispatchRuntime::default());
 
     // Responses ingress → native first target fails → translated Chat succeeds.
+    // The history carries a native-only reasoning replay item: the failed
+    // native attempt must not add a replay loss, the Chat fallback attempt
+    // must (exactly one), and no ciphertext may reach the Chat wire.
+    let client_body = serde_json::json!({
+        "model": "route-model",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "gAAAA-fallback-cipher"
+            }
+        ]
+    })
+    .to_string();
     let resp = app
         .oneshot(
             Request::builder()
@@ -1330,9 +1333,7 @@ async fn cross_lane_fallback_native_responses_fail_then_chat_translated_ok() {
                 .uri("/v1/responses")
                 .header("Authorization", "Bearer mx-key")
                 .header("content-type", "application/json")
-                .body(Body::from(
-                    r#"{"model":"route-model","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
-                ))
+                .body(Body::from(client_body))
                 .unwrap(),
         )
         .await
@@ -1345,6 +1346,55 @@ async fn cross_lane_fallback_native_responses_fail_then_chat_translated_ok() {
     let json = body_json(resp).await;
     assert_eq!(json["object"], "response");
     assert_eq!(json["output"][0]["content"][0]["text"], "fallback ok");
+
+    // Chat fallback wire: rewritten model, one user turn, no native item and
+    // no ciphertext.
+    let req = req_rx.await.expect("Chat fallback request bytes");
+    let (request_line, upstream) = parse_upstream_request(&req);
+    assert!(
+        request_line.starts_with("POST /chat/completions "),
+        "got {request_line}"
+    );
+    assert_eq!(upstream["model"], "real-model");
+    let messages = upstream["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.len(),
+        1,
+        "encrypted-only reasoning must not become an empty assistant turn: {upstream}"
+    );
+    assert!(
+        !upstream.to_string().contains("gAAAA-fallback-cipher"),
+        "ciphertext must not reach the Chat target: {upstream}"
+    );
+
+    // Only the Chat attempt records the native replay loss (the native
+    // attempt is a successful carrier and must contribute nothing).
+    observed.collector.flush().await;
+    let logs = observed
+        .collector
+        .store()
+        .query_logs(sag_analytics::LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let summary = logs
+        .iter()
+        .find_map(|log| log.loss_summary.as_deref())
+        .expect("Chat fallback must report the native replay loss");
+    assert!(
+        summary.starts_with("1 entries"),
+        "exactly one loss entry (Chat attempt only): {summary}"
+    );
+    assert!(
+        summary.contains("messages[1].native_responses_reasoning[0]:unsupported_by_target"),
+        "loss must be named: {summary}"
+    );
+    assert!(
+        !summary.contains("gAAAA-fallback-cipher"),
+        "loss summary must not snapshot ciphertext: {summary}"
+    );
 }
 
 // ── gateway-local stream interruptions (no upstream bytes at all) ─────
@@ -2047,5 +2097,349 @@ async fn responses_native_passthrough_preserves_sse_comments() {
     assert_eq!(
         text, sse,
         "the native lane must forward the upstream frames verbatim: {text}"
+    );
+}
+
+// ── Responses ingress × Chat upstream: native replay boundary ──────
+
+/// Native-only Responses replay data (`reasoning` item with ciphertext) cannot
+/// be carried by a Chat target: the upstream body must contain no ciphertext
+/// and no pointless empty assistant turn, and the CallLog must name the loss
+/// (null value snapshot only). A Responses native target is the only carrier.
+#[tokio::test]
+async fn responses_ingress_chat_upstream_drops_native_reasoning_with_named_loss() {
+    let chat_resp = r#"{
+        "id": "c1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "real-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }"#;
+    let expected = chat_resp.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let state = build_state(&base_url, "mx-key", Upstream::Chat).await;
+    let observed = state.clone();
+    let app = build_router(state, DispatchRuntime::default());
+
+    let body = serde_json::json!({
+        "model": "route-model",
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "gAAAA-chat-target-cipher"
+            }
+        ]
+    })
+    .to_string();
+    let resp = app
+        .oneshot(responses_request(&body, "mx-key"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["output"][0]["content"][0]["text"], "ok");
+
+    let req = req_rx.await.expect("request bytes");
+    let (request_line, upstream) = parse_upstream_request(&req);
+    assert!(
+        request_line.starts_with("POST /chat/completions "),
+        "got {request_line}"
+    );
+    assert_eq!(upstream["model"], "real-model");
+    let messages = upstream["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.len(),
+        1,
+        "encrypted-only reasoning must not become an empty assistant turn: {upstream}"
+    );
+    assert_eq!(messages[0]["role"], "user");
+    assert!(
+        !upstream.to_string().contains("gAAAA-chat-target-cipher"),
+        "ciphertext must not reach a Chat target: {upstream}"
+    );
+    assert!(
+        !upstream.to_string().contains("encrypted_content"),
+        "native metadata must not reach a Chat target: {upstream}"
+    );
+
+    observed.collector.flush().await;
+    let logs = observed
+        .collector
+        .store()
+        .query_logs(sag_analytics::LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1, "one CallLog row per request");
+    let summary = logs[0]
+        .loss_summary
+        .as_deref()
+        .expect("a Chat target must report the native replay loss");
+    assert!(
+        summary.contains("messages[1].native_responses_reasoning[0]:unsupported_by_target"),
+        "loss must be named with its field path: {summary}"
+    );
+    assert!(
+        !summary.contains("gAAAA-chat-target-cipher"),
+        "ciphertext must never reach the loss summary: {summary}"
+    );
+}
+
+// ── Responses ingress × Anthropic fallback: tool-result ordering ─────
+
+/// Run the real HTTP chain: Responses native target fails (dead address),
+/// dispatch falls back to an Anthropic target whose mock captures the body.
+/// Returns `(anthropic request body, CallLog loss summary, client response)`.
+async fn responses_to_anthropic_fallback(
+    reasoning: serde_json::Value,
+) -> (serde_json::Value, Option<String>, serde_json::Value) {
+    use sag_config::BackoffConfig;
+
+    let anthropic_resp = r#"{
+        "id": "msg_fb",
+        "type": "message",
+        "role": "assistant",
+        "model": "real-model",
+        "content": [{"type": "text", "text": "fallback ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 2}
+    }"#;
+    let expected = anthropic_resp.to_string();
+    let (base_url, req_rx) = spawn_server_capturing(move |mut stream| {
+        let expected = expected.clone();
+        async move {
+            respond_json(&mut stream, &expected).await;
+        }
+    })
+    .await;
+
+    let dead = "http://127.0.0.1:1";
+    let mut providers = HashMap::new();
+    for (pname, purl, api_key) in [
+        ("openai-native", dead, sag_core::ApiKind::Responses),
+        (
+            "anthropic",
+            base_url.as_str(),
+            sag_core::ApiKind::AnthropicMessages,
+        ),
+    ] {
+        let mut pc = ProviderConfig {
+            api_keys: vec!["sk-test".into()],
+            key_strategy: KeyStrategy::FillFirst,
+            proxy_mode: ProxyMode::default(),
+            timeout_secs: 2,
+            anthropic_cache_control: false,
+            ..ProviderConfig::default()
+        };
+        pc.apis.insert(
+            api_key,
+            ApiConfig {
+                base_url: purl.to_string(),
+                ..ApiConfig::default()
+            },
+        );
+        providers.insert(pname.to_string(), pc);
+    }
+    let backoff = BackoffConfig {
+        retries: 0,
+        base_ms: 1,
+        jitter: false,
+        ..BackoffConfig::default()
+    };
+    let config = GatewayConfig {
+        gateway_auth: Some(GatewayAuthConfig {
+            api_keys: vec!["mx-key".into()],
+        }),
+        providers,
+        backoff,
+        routes: vec![RouteConfig {
+            session_ttl_secs: None,
+            session_max_entries: None,
+            model_name: "route-model".into(),
+            api_endpoint: None,
+            pipeline: sag_config::Pipeline::Chat,
+            retries: Some(0),
+            timeout_secs: None,
+            strategy: Strategy::FillFirst,
+            targets: vec![
+                RouteTarget {
+                    extra: HashMap::new(),
+                    retries: Some(0),
+                    timeout_secs: Some(2),
+                    provider: "openai-native".into(),
+                    real_model: Some("real-model".into()),
+                    priority: 1,
+                    capabilities: None,
+                },
+                RouteTarget {
+                    extra: HashMap::new(),
+                    retries: Some(0),
+                    timeout_secs: Some(5),
+                    provider: "anthropic".into(),
+                    real_model: Some("real-model".into()),
+                    priority: 2,
+                    capabilities: None,
+                },
+            ],
+        }],
+        ..sag_config::gateway_config_base!()
+    };
+    let handle = ConfigHandle::from_config(config);
+    let mut registry: HashMap<String, Arc<dyn sag_providers::LlmProvider>> = HashMap::new();
+    let cfg_read = handle.read().await;
+    for (pname, pc) in cfg_read.providers.iter() {
+        let provider = sag_providers::create_provider(pname.clone(), pc).unwrap();
+        registry.insert(pname.clone(), provider);
+    }
+    drop(cfg_read);
+    let state = test_app_state(handle, Arc::new(tokio::sync::RwLock::new(registry))).await;
+    let observed = state.clone();
+    let app = build_router(state, DispatchRuntime::default());
+
+    let body = serde_json::json!({
+        "model": "route-model",
+        "max_output_tokens": 256,
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+             "arguments": "{\"city\":\"SF\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "72F"},
+            reasoning,
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "final"}]}
+        ]
+    })
+    .to_string();
+    let resp = app
+        .oneshot(responses_request(&body, "mx-key"))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "fallback via Anthropic must succeed"
+    );
+    let client = body_json(resp).await;
+
+    let req = req_rx.await.expect("Anthropic fallback request bytes");
+    let (request_line, upstream) = parse_upstream_request(&req);
+    assert!(
+        request_line.starts_with("POST /messages "),
+        "got {request_line}"
+    );
+
+    observed.collector.flush().await;
+    let logs = observed
+        .collector
+        .store()
+        .query_logs(sag_analytics::LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let loss = logs.iter().find_map(|log| log.loss_summary.clone());
+    (upstream, loss, client)
+}
+
+#[tokio::test]
+async fn responses_to_anthropic_fallback_orders_tool_result_before_encrypted_only_reasoning() {
+    let (upstream, loss, client) = responses_to_anthropic_fallback(serde_json::json!({
+        "type": "reasoning",
+        "summary": [],
+        "encrypted_content": "gAAAA-fallback-cipher"
+    }))
+    .await;
+
+    assert_eq!(client["output"][0]["content"][0]["text"], "fallback ok");
+    assert_eq!(upstream["model"], "real-model");
+
+    let messages = upstream["messages"].as_array().expect("messages");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant", "user", "assistant"],
+        "tool_result must precede the assistant continuation: {upstream}"
+    );
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    assert_eq!(messages[1]["content"][0]["id"], "call_1");
+    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_1");
+    assert_eq!(messages[3]["content"], "final");
+    assert!(
+        !upstream.to_string().contains("gAAAA-fallback-cipher"),
+        "ciphertext must not reach the Anthropic fallback: {upstream}"
+    );
+
+    let loss = loss.expect("fallback must report the native replay loss");
+    assert!(
+        loss.starts_with("1 entries"),
+        "exactly one replay loss (native attempt contributes none): {loss}"
+    );
+    assert!(
+        loss.contains("messages[3].native_responses_reasoning[0]:unsupported_by_target"),
+        "loss must be named: {loss}"
+    );
+    assert!(
+        !loss.contains("gAAAA-fallback-cipher"),
+        "loss must not snapshot ciphertext: {loss}"
+    );
+}
+
+#[tokio::test]
+async fn responses_to_anthropic_fallback_orders_tool_result_before_readable_reasoning() {
+    let (upstream, loss, _client) = responses_to_anthropic_fallback(serde_json::json!({
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "thinking"}],
+        "encrypted_content": "gAAAA-readable-cipher"
+    }))
+    .await;
+
+    let messages = upstream["messages"].as_array().expect("messages");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant", "user", "assistant", "assistant"],
+        "tool_result must precede the readable reasoning turn: {upstream}"
+    );
+    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_1");
+    assert_eq!(
+        messages[3]["content"], "thinking",
+        "readable projection is ordinary text: {upstream}"
+    );
+    assert_eq!(messages[4]["content"], "final");
+    assert!(
+        !upstream.to_string().contains("gAAAA-readable-cipher"),
+        "ciphertext must not reach the Anthropic fallback: {upstream}"
+    );
+
+    let loss = loss.expect("fallback must report the native replay loss");
+    assert!(loss.starts_with("1 entries"), "loss: {loss}");
+    assert!(
+        loss.contains("messages[3].native_responses_reasoning[0]:unsupported_by_target"),
+        "loss must be named with the IR index: {loss}"
     );
 }

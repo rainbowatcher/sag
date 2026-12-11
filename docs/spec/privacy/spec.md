@@ -15,7 +15,7 @@ updated: 2026-11-11
 
 - `sag-privacy/src/placeholder.rs` — `make`（确定性占位符）、`placeholder_len`（按 `kind.to_uppercase()` 的字节长度）、`PlaceholderMap`（占位符 → 明文反向索引，`extend` 合并、`replace_in` 单遍最长优先替换）
 - `sag-privacy/src/rules.rs` — `CompiledRule { kind, re, adj, check }`、`Adjacency { Digits, Wordish, Dotted, None }`、`Checksum { Luhn, IdCardCn, Iban }`（含 `verifies_check_digit`）、`boundary_ok`（`Dotted` 额外按「点分串」看两侧的 `.`）、`legacy_birth_date_ok` / `days_in_month`、8 条内置 pattern 常量（`IPV4_PATTERN` 把八位组范围 `0–255` 写进 pattern 本身）
-- `sag-privacy/src/engine.rs` — `PrivacyEngine::compile`（内置 + 自定义正则 + Aho-Corasick 词表）、`scan`（候选收集 + allowlist + 贪心非重叠解析，排序键 `(start 升序, end 降序, check_digit 降序, order 升序)`）、`mask_text`、`mask_request`（Chat 请求全字段）、`mask_ir`（IR 原地脱敏，遍历层 `scrub_blocks` / `scrub_json` / `scrub_map`）、`UNSCANNED_KEYS`、`Outcome`、`MaskReport`
+- `sag-privacy/src/engine.rs` — `PrivacyEngine::compile`（内置 + 自定义正则 + Aho-Corasick 词表）、`scan`（候选收集 + allowlist + 贪心非重叠解析，排序键 `(start 升序, end 降序, check_digit 降序, order 升序)`）、`mask_text`、`mask_request`（Chat 请求全字段）、`mask_ir`（IR 原地脱敏，遍历层 `scrub_blocks` / `scrub_json` / `scrub_map` / `scrub_native_reasoning`）、`UNSCANNED_KEYS`、`Outcome`、`MaskReport`
 - `sag-privacy/src/restore.rs` — `RestoreWriter`（SSE 逐帧还原，`FRAME_SEPS = ["\n\n", "\r\n\r\n"]`）
 - `sag-privacy/src/lib.rs` — 公开再导出
 
@@ -73,26 +73,30 @@ sequenceDiagram
             E-->>C: 503 SERVICE_UNAVAILABLE
         else 编译成功
             G->>E: mask_request(&mut candidate)
-            alt Blocked
+            alt Blocked（Chat 视图）
                 E-->>C: 400 privacy_violation（kind=count）
-            else Masked
-                E-->>G: MaskReport{hits, map}
-                G->>G: mask_ir(&mut ir.clone())（原地脱敏）
-                G->>G: restore_map = map.extend(&ir_report.map)
-                G->>P: masked request + masked IR
-                P-->>G: 响应（含占位符）
-                G->>R: privacy_map（restore=true 时）
-                R-->>C: 还原后的明文
-            else Detected（warn）
-                E-->>G: MaskReport{hits, map=∅}
-                G->>P: 原请求
-                P-->>C: 上游原文
-            else Clean
-                G->>P: 原请求
+            else 非 Blocked（Masked / Detected / Clean）
+                E-->>G: Chat MaskReport / Clean
+                Note over G,E: 无论 Chat 结果，都再扫实际 IR（IR-only 字段不可被 Clean/Detected 短路）
+                G->>E: mask_ir(&mut ir.clone())（原地脱敏）
+                alt Blocked（IR 视图）
+                    E-->>C: 400 privacy_violation（kind=count）
+                else IR Masked
+                    G->>G: restore_map = Chat map.extend(&IR map)
+                    G->>G: privacy_ir = masked IR；Chat Masked 时 privacy_request = masked Chat
+                    G->>P: masked request（若 Chat Masked）+ masked IR
+                    P-->>G: 响应（含占位符）
+                    G->>R: privacy_map（restore=true 时）
+                    R-->>C: 还原后的明文
+                else IR Detected / Clean（warn / clean 模式）
+                    G->>P: 原请求 + 原 IR
+                    P-->>C: 上游原文
+                end
             end
         end
     end
 ```
+
 
 ### 检测流水线（`scan`）
 
@@ -258,11 +262,13 @@ stateDiagram-v2
 
 ### 原地脱敏 IR，而非编解码往返
 
-masked 请求需要同步到 IR（translated lane 的编码源），实现上是 `let mut masked_ir = original_ir.clone(); engine.mask_ir(&mut masked_ir)`：`mask_ir` 遍历 `IrRequest` 的每个字符串叶子（content 各 block 变体的 `text` / `ToolUse.name` / `ToolUse.arguments` / `ToolResult.content`、`IrMessage.name` / `raw` / `tool_calls[].arguments`、`tools[].description` / `input_schema` / `raw`、`tool_choice` / `response_format` / `metadata` / `stop` / `reasoning.thinking` / 顶层 `raw`），用与 `mask_request` **同一个** `scan` + `mask_text` + `PlaceholderMap` 替换，因此 messages 内外同文本得同一占位符。
+masked 请求需要同步到 IR（translated lane 的编码源），实现上是 `let mut masked_ir = original_ir.clone(); engine.mask_ir(&mut masked_ir)`：`mask_ir` 遍历 `IrRequest` 的每个字符串叶子（content 各 block 变体的 `text` / `ToolUse.name` / `ToolUse.arguments` / `ToolResult.content`、`IrMessage.name` / `raw` / `tool_calls[].arguments`、`tools[].description` / `input_schema` / `raw`、`tool_choice` / `response_format` / `metadata` / `stop` / `reasoning.thinking` / 顶层 `raw`、`native_responses_reasoning` 的 `summary` / `content` / 未知字段），用与 `mask_request` **同一个** `scan` + `mask_text` + `PlaceholderMap` 替换，因此 messages 内外同文本得同一占位符。native reasoning sidecar 里仅识别到的 string / `null` `encrypted_content` 按密文跳过（不扩展全局 `UNSCANNED_KEYS`，结构化值仍扫描），其余协议 identity 键（`id` / `type` / `url` …）沿用既有 `UNSCANNED_KEYS` 策略。
+
+**dispatch 必须扫描两视图**（曾经的缺陷，已修）：`mask_ir` 只在 Chat 视图 `Masked` 时被调用的旧门控会让只存在于 IR（例如 Responses reasoning sidecar 未知字段）的 PII 在 `mask` / `block` / `warn` 三种模式下都被跳过。现在先扫 Chat 副本，**无论其结果**再扫实际 IR（`ir: None` 时保持既有的「从 Chat 副本解码」回退）；`Blocked` / `Masked` / `Detected` 与还原 map 均按两视图合并判定。
 
 **Trade-off**：放弃「用 `ChatCompletionsCodec::decode_request(&candidate)` 整包往返重建 IR」。`routes.rs` 对 Anthropic / Responses 请求体是直接解码的，用 Chat 编解码器整包往返会把 `IrContentBlock::Reasoning` 降级成 `Text`（Anthropic thinking 变成可见正文）、把 `ToolResult` 拆成独立 `role:"tool"` 消息、并让 `Raw` 块走 loss 路径——而且这些 loss 不会进 `ir.loss`（`..original.clone()` 保留原值），属静默结构丢弃。原地遍历保持 block 变体与 `ir.loss` 不变，代价是新增字段需要同步 `mask_ir` 的遍历（`mask_ir` 单测断言每个字段都被覆盖）。
 
-**还原侧必须合并两份 map**（曾经的缺陷，已修）：IR 是**第二个**脱敏源而不是 Chat 请求的镜像——Anthropic / Responses ingress 的 IR 携带 Chat 副本没有的字段（未知顶层键存在 `ir.raw`、`Reasoning` 的 thinking 文本、`ToolResult` 内容），这些占位符只出现在 `mask_ir` 的 `MaskReport.map` 里。dispatcher 现在做 `restore_map = report.map` + `restore_map.extend(&ir_report.map)`，再据此构造 `privacy_map`；**只合并 map，不合并 `hits`**，因为两份扫描覆盖同一段消息文本，合并计数会重复。`PlaceholderMap::extend` 用 `or_insert`，冲突时保留既有条目（占位符确定性使冲突必为同一明文），因此合并顺序无关。
+**还原侧必须合并两份 map**（曾经缺的缺陷，已修）：IR 是**第二个**脱敏源而不是 Chat 请求的镜像——Anthropic / Responses ingress 的 IR 携带 Chat 副本没有的字段（未知顶层键存在 `ir.raw`、`Reasoning` 的 thinking 文本、`ToolResult` 内容、Responses reasoning sidecar），这些占位符只出现在 `mask_ir` 的 `MaskReport.map` 里。dispatcher 现在做 `restore_map = chat_report.map` + `restore_map.extend(&ir_report.map)`，再据此构造 `privacy_map`；**只合并 map，不合并 `hits`**：两视图共享的消息文本无法用现有 API 精确去重，因此命中按视图分别报告（`hits` = Chat 计数、`ir_hits` = IR 计数），既不求和也不静默丢弃 IR-only 命中。`PlaceholderMap::extend` 用 `or_insert`，冲突时保留既有条目（占位符确定性使冲突必为同一明文），因此合并顺序无关。
 
 ### `map = None` 的零开销路径
 
@@ -405,9 +411,9 @@ provider / auth / runtime 字段的保存若未改变 privacy，`write_privacy_s
 - `custom_words` 空串在编译期被丢弃（空 pattern 会在每个偏移命中）；`allowlist` 同样丢弃空串
 - 只有 `PrivacyMode::Mask` 会改写请求；`warn` / `block` 的 `MaskReport.map` 恒为空
 - `mask_request` 扫描请求的每个字符串叶子：`messages[].content`（字符串或内容块里的文本叶子）、`messages[].name`、`messages[].extra`、`stop`、`metadata`、`tools`、`tool_choice`、`response_format`、`logit_bias`、`prediction`、`moderation`、`web_search_options` 等顶层字段与 `extra` 兜底字段；除 `UNSCANNED_KEYS`（`model` / `role` / `type` / id 类键、`data` / `file_data` / `url` 不透明载荷）外，其余字段必须逐字节不变；对象键名恒不扫描
-- `mask_ir` 原地遍历 `IrRequest` 全部字符串叶子，**不** 走任何编解码往返：block 变体（`Reasoning` / `ToolResult` / `Raw`）与 `ir.loss` 恒不变，`model` 与 `tool_call_id` / `id` 恒不改写
+- `mask_ir` 原地遍历 `IrRequest` 全部字符串叶子（含 `native_responses_reasoning` 的可读字段；仅识别到的 string / `null` `encrypted_content` 不扫描），**不必** 走任何编解码往返：block 变体（`Reasoning` / `ToolResult` / `Raw`）与 `ir.loss` 恒不变，`model` 与 `tool_call_id` / `id` 恒不改写
 - `mask_request` 与 `mask_ir` 共用同一 `PlaceholderMap` 语义：同 `(kind, text, salt)` 恒得同一占位符
-- `privacy_map` 仅在 `privacy_cfg.restore && !restore_map.is_empty()` 时被填充；`restore_map` = `mask_request` 的 map 合并 `mask_ir` 的 map（`extend`），而 `hits` 只取 `mask_request` 的计数
+- 启用模式下 `mask_request` 与 `mask_ir` 均会被调用，IR 扫描不受 Chat 视图结果门控；`privacy_map` 仅在 `privacy_cfg.restore && !restore_map.is_empty()` 时被填充；`restore_map` = 两视图 map 的 `extend` 合并，`hits` / `ir_hits` 按视图分别报告且不求和
 - `privacy_restored_response` 在 `map == None` 时走 `(StatusCode::OK, Json(body))`，不得插入任何序列化往返
 - `RestoreWriter` 只改写 `data:` 帧里的 JSON **字符串值**（不含对象键）；非 `data:` 帧、非 JSON payload、无命中的帧一律原样返回
 - `RestoreWriter` 的帧终止符集合恒为 `{\n\n, \r\n\r\n}`，分隔符整体匹配（半截分隔符不切帧），还原帧用原终止符收尾

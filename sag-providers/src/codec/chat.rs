@@ -706,6 +706,7 @@ fn decode_message(msg: &ChatMessage, idx: usize, loss: &mut sag_core::LossInvent
         tool_call_id,
         tool_calls,
         raw,
+        native_responses_reasoning: Vec::new(),
     }
 }
 
@@ -963,8 +964,12 @@ fn encode_message(
     // Emit the primary message when it has content/tool_calls/name, or when
     // there is nothing else to emit. Pure tool_result turns skip an empty
     // wrapper. Assistant with tool_calls may keep null/empty content (B2).
+    // A message carrying only native Responses reasoning (e.g. an
+    // `encrypted_content`-only replay item with no readable text) has no
+    // projection for this target — do not emit a pointless empty turn; the
+    // native-only data loss is reported by dispatch.
     let has_payload = !content_blocks.is_empty() || !tool_calls.is_empty() || msg.name.is_some();
-    if has_payload || tool_results.is_empty() {
+    if has_payload || (tool_results.is_empty() && !msg.is_native_reasoning_only()) {
         out.push(ChatMessage {
             role,
             content,
@@ -1028,6 +1033,7 @@ fn encode_content(blocks: &[IrContentBlock]) -> Value {
             IrContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
             IrContentBlock::Image { data } => Some(data.clone()),
             IrContentBlock::Audio { data } => Some(data.clone()),
+            IrContentBlock::Refusal { text } => Some(json!({"type": "text", "text": text})),
             IrContentBlock::Document { data } => Some(data.clone()),
             IrContentBlock::Raw(v) => Some(v.clone()),
             IrContentBlock::Reasoning { text } => Some(json!({"type": "text", "text": text})),
@@ -1385,6 +1391,45 @@ mod tests {
         let ir = ChatCompletionsCodec::decode_request(&chat);
         let back = ChatCompletionsCodec::encode_request(&ir);
         (ir, back)
+    }
+
+    /// Native-only Responses replay data (e.g. an `encrypted_content`-only
+    /// reasoning item with no readable projection) must not become an empty
+    /// Chat assistant turn; the chiphered payload never reaches the Chat body.
+    #[test]
+    fn native_only_responses_reasoning_is_not_sent_to_chat() {
+        let ir = IrRequest {
+            model: "m".into(),
+            messages: vec![
+                IrMessage {
+                    role: IrRole::User,
+                    content: vec![IrContentBlock::Text { text: "hi".into() }],
+                    ..Default::default()
+                },
+                IrMessage {
+                    role: IrRole::Assistant,
+                    content: Vec::new(),
+                    native_responses_reasoning: vec![json!({
+                        "type": "reasoning",
+                        "summary": [],
+                        "encrypted_content": "ciphertext"
+                    })],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (req, loss) = ChatCompletionsCodec::encode_request_with_loss(&ir);
+        let body = serde_json::to_value(&req).expect("serialize chat request");
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 1, "no empty assistant fallback: {body}");
+        assert_eq!(messages[0]["role"], "user");
+        assert!(
+            !body.to_string().contains("ciphertext"),
+            "ciphertext must not reach a Chat target: {body}"
+        );
+        // The loss is recorded by dispatch per actual target, not here.
+        assert!(loss.is_empty(), "chat encode loss: {loss:?}");
     }
 
     // ── request round-trips (5+ golden cases) ─────────────────────

@@ -354,6 +354,7 @@ impl AnthropicMessagesCodec {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 raw: Map::new(),
+                native_responses_reasoning: Vec::new(),
             });
         }
 
@@ -1445,6 +1446,7 @@ fn decode_request_message(
         tool_call_id: None,
         tool_calls,
         raw,
+        native_responses_reasoning: Vec::new(),
     });
 }
 
@@ -1601,7 +1603,36 @@ fn encode_messages(msgs: &[&IrMessage], loss: &mut sag_core::LossInventory) -> V
             continue;
         }
 
+        // Anthropic tool_result blocks must immediately follow their
+        // tool_use turn. A following assistant turn — whether a Responses
+        // reasoning projection or the assistant continuation — must not
+        // overtake a buffered result (Responses history order is
+        // `function_call_output → reasoning → assistant`). Flush into its own
+        // user turn before any assistant message; the skipped encrypted-only
+        // reasoning case is covered too, so the result still precedes the
+        // continuation.
+        if msg.role == IrRole::Assistant {
+            flush_pending_tool_results(&mut out, &mut pending_tool_results);
+        }
+
+        // Native-only Responses reasoning replay data (e.g.
+        // `encrypted_content` with an empty `summary`): Anthropic has no
+        // readable projection and cannot carry the native item, so skip the
+        // empty turn instead of fabricating one. Dispatch records the
+        // native-only loss.
+        if msg.is_native_reasoning_only() {
+            continue;
+        }
+
         let mut blocks: Vec<AnthropicContentBlock> = Vec::new();
+
+        // A readable Responses reasoning summary is a **foreign text
+        // projection**, not an Anthropic thinking block: it has no signature
+        // and the official schema requires thinking history to be replayed
+        // verbatim. Encode it as ordinary `text` for messages carrying the
+        // native Responses sidecar; source-Anthropic thinking (no sidecar)
+        // keeps the existing `thinking` mapping.
+        let responses_projection = !msg.native_responses_reasoning.is_empty();
 
         // Pending tool_results attach to this user turn first.
         if msg.role == IrRole::User && !pending_tool_results.is_empty() {
@@ -1611,7 +1642,11 @@ fn encode_messages(msgs: &[&IrMessage], loss: &mut sag_core::LossInventory) -> V
         // Content blocks → Anthropic blocks (skip pure-text fast path
         // only when empty).
         for block in &msg.content {
-            if let IrContentBlock::ToolResult {
+            if responses_projection && let IrContentBlock::Reasoning { text } = block {
+                blocks.push(content_block_from_value(
+                    json!({"type": "text", "text": text}),
+                ));
+            } else if let IrContentBlock::ToolResult {
                 tool_call_id,
                 content,
                 is_error,
@@ -1686,16 +1721,29 @@ fn encode_messages(msgs: &[&IrMessage], loss: &mut sag_core::LossInventory) -> V
         });
     }
 
-    // Trailing tool_results with no following user turn → append a user turn.
-    if !pending_tool_results.is_empty() {
-        out.push(MessageParam {
-            role: "user".to_string(),
-            content: MessageContent::Blocks(pending_tool_results),
-            extra: Map::new(),
-        });
-    }
+    // Trailing tool_results with no following user/assistant turn → append a
+    // user turn.
+    flush_pending_tool_results(&mut out, &mut pending_tool_results);
 
     out
+}
+
+/// Append buffered `tool_result` blocks as a user turn (no-op when empty).
+///
+/// Anthropic requires each `tool_result` to follow the assistant `tool_use`
+/// turn before any later assistant/user message.
+fn flush_pending_tool_results(
+    out: &mut Vec<MessageParam>,
+    pending: &mut Vec<AnthropicContentBlock>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    out.push(MessageParam {
+        role: "user".to_string(),
+        content: MessageContent::Blocks(std::mem::take(pending)),
+        extra: Map::new(),
+    });
 }
 
 /// Build an Anthropic `tool_result` content block.
@@ -1809,6 +1857,7 @@ fn encode_content_block_value(
             }
             Value::Object(tr)
         }
+        IrContentBlock::Refusal { text } => json!({"type": "text", "text": text}),
         IrContentBlock::Raw(v) => v.clone(),
     }
 }
@@ -2060,6 +2109,93 @@ mod tests {
     fn encode_resp_json(ir: &IrResponse) -> Value {
         serde_json::to_value(AnthropicMessagesCodec::encode_response(ir))
             .expect("encoded response must serialize")
+    }
+
+    /// Native-only Responses replay data with no readable projection must not
+    /// become an empty Anthropic turn, and its ciphertext never reaches the
+    /// Anthropic body.
+    #[test]
+    fn native_only_responses_reasoning_is_not_sent_to_anthropic() {
+        let ir = IrRequest {
+            model: "m".into(),
+            max_tokens: Some(64),
+            messages: vec![
+                IrMessage {
+                    role: IrRole::User,
+                    content: vec![IrContentBlock::Text { text: "hi".into() }],
+                    ..Default::default()
+                },
+                IrMessage {
+                    role: IrRole::Assistant,
+                    content: Vec::new(),
+                    native_responses_reasoning: vec![json!({
+                        "type": "reasoning",
+                        "summary": [],
+                        "encrypted_content": "ciphertext"
+                    })],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (body, loss) = encode_json_with_loss(&ir, "m");
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 1, "no empty assistant fallback: {body}");
+        assert_eq!(messages[0]["role"], "user");
+        assert!(
+            !body.to_string().contains("ciphertext"),
+            "ciphertext must not reach an Anthropic target: {body}"
+        );
+        assert!(loss.is_empty(), "anthropic encode loss: {loss:?}");
+    }
+
+    /// A non-empty readable Responses summary is foreign text, not an
+    /// Anthropic thinking block: unsigned thinking history would be rejected.
+    /// The native Responses sidecar still cannot be carried (dispatch records
+    /// the loss), and the ciphertext never reaches the wire.
+    #[test]
+    fn responses_reasoning_projection_encodes_as_text_not_thinking() {
+        let ir = IrRequest {
+            model: "m".into(),
+            max_tokens: Some(64),
+            messages: vec![
+                IrMessage {
+                    role: IrRole::User,
+                    content: vec![IrContentBlock::Text { text: "hi".into() }],
+                    ..Default::default()
+                },
+                IrMessage {
+                    role: IrRole::Assistant,
+                    content: vec![IrContentBlock::Reasoning {
+                        text: "mail alice@example.com".into(),
+                    }],
+                    native_responses_reasoning: vec![json!({
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "mail alice@example.com"}],
+                        "encrypted_content": "ciphertext"
+                    })],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (body, loss) = encode_json_with_loss(&ir, "m");
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 2, "body: {body}");
+        assert_eq!(
+            messages[1]["content"],
+            json!("mail alice@example.com"),
+            "readable projection must be ordinary text: {body}"
+        );
+        assert!(
+            !body.to_string().contains("thinking"),
+            "foreign summary must not become unsigned thinking: {body}"
+        );
+        assert!(
+            !body.to_string().contains("ciphertext"),
+            "ciphertext must not reach an Anthropic target: {body}"
+        );
+        assert!(loss.is_empty(), "anthropic encode loss: {loss:?}");
     }
 
     // ── resolve_budget (migrated from anthropic.rs) ─────────────

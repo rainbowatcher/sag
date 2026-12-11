@@ -469,6 +469,12 @@ impl PrivacyEngine {
                 self.scrub_json(&mut call.arguments, rewrite, &mut map, &mut hits);
             }
             self.scrub_map(&mut msg.raw, rewrite, &mut map, &mut hits);
+            self.scrub_native_reasoning(
+                &mut msg.native_responses_reasoning,
+                rewrite,
+                &mut map,
+                &mut hits,
+            );
         }
 
         for tool in ir.tools.iter_mut() {
@@ -521,7 +527,9 @@ impl PrivacyEngine {
     ) {
         for block in blocks.iter_mut() {
             match block {
-                IrContentBlock::Text { text } | IrContentBlock::Reasoning { text } => {
+                IrContentBlock::Text { text }
+                | IrContentBlock::Reasoning { text }
+                | IrContentBlock::Refusal { text } => {
                     self.scrub_string(text, rewrite, map, hits);
                 }
                 IrContentBlock::ToolUse {
@@ -540,6 +548,49 @@ impl PrivacyEngine {
                 IrContentBlock::Image { .. }
                 | IrContentBlock::Document { .. }
                 | IrContentBlock::Audio { .. } => {}
+            }
+        }
+    }
+
+    /// Scrub the readable text of native Responses reasoning items while
+    /// leaving the recognized `encrypted_content` ciphertext opaque.
+    ///
+    /// Scope is deliberately narrow: only the top-level `encrypted_content`
+    /// key of an item held in [`IrMessage::native_responses_reasoning`] is
+    /// skipped (like media payloads). Every other field — `summary[].text`,
+    /// unmodelled `content[].text`, unknown string fields — is still scanned,
+    /// so a client cannot hide PII in a reasoning item. `UNSCANNED_KEYS` stays
+    /// key-based and global; ciphertext keys must not join it.
+    fn scrub_native_reasoning(
+        &self,
+        items: &mut [Value],
+        rewrite: bool,
+        map: &mut PlaceholderMap,
+        hits: &mut Vec<(String, usize)>,
+    ) {
+        for item in items.iter_mut() {
+            match item {
+                Value::Object(object) => {
+                    for (key, value) in object.iter_mut() {
+                        // Recognized ciphertext: only the string (and `null`)
+                        // form is opaque, like media payloads. A structured
+                        // value under this key is not a ciphertext and gets
+                        // scanned normally.
+                        if key == "encrypted_content"
+                            && matches!(value, Value::String(_) | Value::Null)
+                        {
+                            continue;
+                        }
+                        // Keep the existing protocol identity policy (`id`,
+                        // `type`, `url`, … are not text and must not be
+                        // masked by this new traversal).
+                        if UNSCANNED_KEYS.contains(&key.as_str()) {
+                            continue;
+                        }
+                        self.scrub_json(value, rewrite, map, hits);
+                    }
+                }
+                other => self.scrub_json(other, rewrite, map, hits),
             }
         }
     }
@@ -1149,6 +1200,7 @@ mod tests {
                     index: Some(0),
                 }],
                 raw: message_raw,
+                native_responses_reasoning: Vec::new(),
             }],
             tools: vec![IrTool {
                 name: "lookup".into(),
@@ -1261,6 +1313,62 @@ mod tests {
         // One placeholder per distinct value, shared across every field.
         assert_eq!(report.hits, vec![("email".to_string(), 15)]);
         assert_eq!(report.map.len(), 15);
+    }
+
+    #[test]
+    fn mask_ir_scans_readable_native_reasoning_but_keeps_ciphertext_opaque() {
+        let engine = engine_with(|cfg| cfg.salt = "s".into());
+        let ph = |text: &str| make("email", text, "s");
+
+        let mut ir = IrRequest {
+            messages: vec![IrMessage {
+                role: IrRole::Assistant,
+                native_responses_reasoning: vec![json!({
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "status": "completed",
+                    "summary": [{
+                        "type": "summary_text",
+                        "text": "please mail alice@example.com"
+                    }],
+                    "content": [{
+                        "type": "reasoning_text",
+                        "text": "bob@example.com"
+                    }],
+                    "unknown_field": {"contact": "carol@example.com"},
+                    "encrypted_content": "gAAAA-cipher-dave@example.com",
+                })],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let Outcome::Masked(report) = engine.mask_ir(&mut ir) else {
+            panic!("mask mode must rewrite the IR");
+        };
+
+        let item = &ir.messages[0].native_responses_reasoning[0];
+        assert_eq!(
+            item["summary"][0]["text"],
+            json!(format!("please mail {}", ph("alice@example.com"))),
+            "summary text is readable and must be scanned"
+        );
+        assert_eq!(
+            item["content"][0]["text"],
+            json!(ph("bob@example.com")),
+            "unmodelled readable fields must be scanned"
+        );
+        assert_eq!(
+            item["unknown_field"]["contact"],
+            json!(ph("carol@example.com")),
+            "unknown fields must be scanned"
+        );
+        assert_eq!(
+            item["encrypted_content"],
+            json!("gAAAA-cipher-dave@example.com"),
+            "recognized reasoning ciphertext stays opaque like media"
+        );
+        assert_eq!(report.hits, vec![("email".to_string(), 3)]);
     }
 
     #[test]

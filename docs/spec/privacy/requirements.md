@@ -83,6 +83,7 @@ updated: 2026-11-11
 
   message 只含「类别=计数」序列，不含明文。
 - `warn` 不产生占位符，因此也不做响应还原。
+- **两视图都扫描**：启用模式先扫合成 Chat 请求，再**无论其结果**扫实际 IR；IR-only 字段（如 Responses reasoning sidecar 的未知字段）不会因 Chat 视图 `Clean` / `Detected` 而被跳过。`block` / `warn` / `mask` 的判定与还原 map 均按两视图合并；命中计数按视图分别报告（`hits` = Chat、`ir_hits` = IR），不求和。
 - 未命中任何检测器时三种模式都不产生副作用（无日志、无改写）。
 
 ### 响应侧还原

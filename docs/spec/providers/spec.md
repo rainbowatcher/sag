@@ -203,6 +203,32 @@ Provider 新增/编辑表单（`ProviderAddForm.vue` / `ProviderEditForm.vue`）
 - ❌ 多态联合的序列化（`untagged` 派生）与反序列化（宏按 tag 分派）不是同一套逻辑，读代码需对照变体列表
 - ❌ 上游响应多一条 lenient 降级分支，属「typed 化不损失健壮性」的额外成本
 
+### Responses 请求 reasoning item 回放与角色化 content part
+
+Responses ingress 的 `input[]` 里，`reasoning` item 是**native-only 数据**：`encrypted_content`、`id` / `status`、空 `summary` 与未知字段都无法进入 IR 的文本投影，却可能决定上游是否接受下一轮请求。设计把「回放数据」与「给外协议的可读投影」分开承载：
+
+| 决策 | 内容 |
+|------|------|
+| request-only `ReasoningInputItem`（`sag-core/src/api/responses.rs`） | `InputItem::Reasoning` 不再是裸 `ReasoningItem`，而是「typed 视图 + 解析后 JSON 对象」。`ReasoningItem` 的 `skip_serializing_if` 会把显式 `null` 归一成缺省键；wrapper 用原始 `Value` 序列化，回放不丢显式 `null` / 未知 / 未来形状。`OutputItem` 与输出 DTO 不变 |
+| message 级 sidecar `IrMessage::native_responses_reasoning` | `#[serde(skip)]`：客户端 Chat / Responses `extra` 反序列化不能填入（不可伪造），IR 序列化 / loss 快照不带出密文。只有 Responses 编码器消费它；Chat / Anthropic 编码器只读 `content` 上的文本投影。opt-in 原始 HTTP debug/trace body 与 provider trace 在本变更前已独立存在，不属于该 sidecar 保证 |
+| JSON 级保真 | sidecar 保存的是**解析后 JSON 对象**：显式 `null`、`summary: []`、`id` / `status`、`encrypted_content`、未知字段都保留；key 顺序 / 数字格式不承诺 |
+| decode 只做「有文本才投影」 | `summary[].text` + 未建模 `content[].text` 非空时才生成 `IrContentBlock::Reasoning`；加密-only item 的 `content` 为空，外部目标不会得到空 assistant 轮次 |
+| typed 无法建模的 reasoning 也保存 | `InputItem::Unknown` 中 `type = "reasoning"` 的对象同样进入 sidecar（文本投影从 JSON 尽力提取）。旧的 structural-drop loss 会快照整个对象（含密文），此处改为原位保存、不记 loss |
+| encode 原位发射 + 纯投影消息 `continue` | `encode_input_items` 先按原顺序发射 sidecar item；`is_native_reasoning_projection()`（有 sidecar 且 content 只剩 Reasoning 投影）直接跳过该 IR 消息，避免把同一 summary 再编码成 assistant `output_text`，也避免合成空消息。普通消息不额外分配过滤 Vec |
+| 工具调用分支 | 同一 IR 消息带 `tool_calls` 时，旧行为（`summary` → synthesized reasoning item）只在**没有** sidecar 时保留；native item 原位在前，顺序与 input 历史一致 |
+| 角色化 text part | `encode_message_item` 的 text part 类型由角色决定：assistant → `output_text`，其余 → `input_text`（官方 schema 的 assistant output message 只接受 `output_text` / `refusal`）。仅当有实际文本时才插入 text part；混排内容不再在头部合成空 `input_text`；纯文本消息继续走 scalar `content`。Responses decode 仅将 **assistant** 的 `refusal` part 保留为独立 `IrContentBlock::Refusal`（user / developer / system / instructions 仍归一化为 `Text`，system lift 不丢），native 编码器逐字回传 `{"type":"refusal"}`，Chat / Anthropic 编码器只投影为普通 `text`（Chat 的未知 `Raw` part 仍逐字透传）；既有 `role_mappings` 把 assistant 改成非 assistant 时，refusal 承载的文本列表降级回旧形态（纯文本 scalar / 混排 `input_text`，其他 part 保留） |
+| loss 记录在实际目标尝试上 | `IrRequest::native_reasoning_replay_losses()` 为每个 sidecar item 生成 `messages[i].native_responses_reasoning[j]:unsupported_by_target`，`value = null`。Responses 目标不调用它；Chat / Anthropic 目标由 `dispatch/chat/mod.rs` 在**实际尝试**内并入 encode 累积器并 warn。入口 `routes.rs` 的 Chat 合成投影不记录（车道未定，记录会让 native 路由误报）。成功 native 往返零 loss |
+| IR 隐私扫描不受 Chat 视图门控 | 隐私启用时 `dispatch/chat/mod.rs` 先扫描合成 Chat 请求，**无论其结果**都再扫描实际 IR（`ir: None` 时仍按既有回退从 Chat 请求解码）；Masked / Detected / Blocked 三个通道都按两视图合并判定与还原 map。命中计数按视图分别报告（`hits` = Chat 计数、`ir_hits` = IR 计数），不求和，避免共享文本双计 |
+| 隐私遍历 | `mask_ir` 新增 sidecar 遍历：`summary` / `content` / 未知字段照常走 `scrub_json`；仅**识别到的 string / `null` `encrypted_content`** 跳过（像 media 一样不透明），不扩展全局 `UNSCANNED_KEYS`，结构化值仍扫描；`id` / `type` / `url` 等继续按既有 `UNSCANNED_KEYS` 策略跳过 |
+
+**Trade-off**：
+
+- ✅ encrypted-only reasoning item 可在 Responses 历史中原位回放，显式 `null` / 未知字段不再被 typed 归一化，第二轮请求不再因伪造空消息被上游 400
+- ✅ native-only 数据与文本投影分离：外协议仍拿到可读文本，但密文 / 原生元数据不进入 Chat / Anthropic 请求、IR 序列化 / loss 快照或 `loss_summary`（opt-in 原始 HTTP debug/trace body 与 provider trace 是独立既有行为，不在本保证内）
+- ✅ loss 只在真正丢弃的尝试上出现，native 路由不会被入口合成投影误报
+- ❌ `IrMessage` 新增一个恒跳过的字段与两个谓词，`InputItem::Reasoning` 换 wrapper；读代码需知道「sidecar = 回放数据，content = 投影」
+- ❌ 保真是 JSON 语义级，不承诺字节顺序；显式 `null` 之外的 typed 缺省行为仍由 DTO 决定
+
 ### Responses 流式 item 生命周期与终止载荷
 
 `codec/responses.rs` 的流式两侧（入口 `stream_encoder` / 上游 `stream_decoder`）各自维护一份 item 生命周期状态，而不是把 item 当无状态帧处理：
@@ -297,6 +323,11 @@ Provider 新增/编辑表单（`ProviderAddForm.vue` / `ProviderEditForm.vue`）
 - usage 解析按字段降级：typed 解析失败时逐字段直读，单个坏子对象（`input_tokens_details` / `cache_creation` 等）不得把整包计数归零
 - 联合桥接必须过 `parse_faithful` round-trip：回序列化与原值逐字相同才收 typed，否则保留 `Unknown(Value)`，禁止凭空合成 `"input": {}` 一类默认值；不经桥接的路径（`decode_response` 的 Raw 臂序列化 typed block）靠 DTO 上「缺省不序列化」的 `Option` 属性兜底（`ToolUseBlock.input` / `ServerToolUseBlock.input` 即此三态：缺 → 不长键，显式 `{}` → 回 `{}`，非空 → 原样）
 - input message 的 `role` 缺失或非字符串一律按 `"user"` 兜底，不得丢弃消息内容
+- `IrMessage::native_responses_reasoning` 是 `#[serde(skip)]` 的 message sidecar：客户端 JSON 不可写入、IR 序列化 / loss 快照不输出，只有 Responses 编码器消费；回放为 JSON 语义级（显式 `null` / 未知字段 / 空 `summary` / 密文保留，不承诺字节顺序）
+- 非 Responses 目标不得下发 native reasoning 数据；实际丢弃记 `messages[i].native_responses_reasoning[j]:unsupported_by_target` 且 `value = null`，成功 native 往返与入口 Chat 合成投影均不产生该 loss
+- Responses 消息的 actual text part 按角色选型（assistant `output_text`，其余 `input_text`），只有实际文本才出现，不得合成空 `input_text` leading part；带 Responses sidecar 的可读投影在 Anthropic 出站编码为 `text`，不得伪造无签名的 `thinking`
+- 隐私启用时 dispatch 必须同时扫描 Chat 视图与 IR（IR-only 字段不被 Chat `Clean` / `Detected` 结果短路）；Masked / Detected / Blocked 与还原 map 合并按两视图判定，命中计数按视图分别报告（`hits` / `ir_hits`），不得求和
+- native reasoning 的可读字段（`summary` / `content` / 未知字段）必须参与脱敏；仅识别到的 string / `null` `encrypted_content` 在 sidecar 作用域内不扫描，全局 `UNSCANNED_KEYS` 不扩展
 - `reject_unsupported` / `reject_unsupported_mode` 保持 `&Value` 签名与 422 消息文本不变
 - SSE 流式路径不做 typed 化
 - 每个 item 的载荷恰好一次进入 IR：`response.output_item.done` 仅在无 delta 供过该 `output_index` 时作为唯一供给者，否则保持静默
@@ -313,6 +344,7 @@ Provider 新增/编辑表单（`ProviderAddForm.vue` / `ProviderEditForm.vue`）
 - `sag-providers/src/codec/tool_raw.rs` — 双轨读取 / 展开写入 / `is_dual_layer` 判别式单元测试
 - `sag-providers/src/codec/{chat,responses,anthropic}.rs` — 跨 codec 工具字段保真（外来 IR 补/省 `type`、`strict` 落位、出站无伪字段、hosted 丢弃记 loss）；Anthropic 侧断言 `"function"` / `""` 按值省略（含 `function_tool_named_web_search_is_not_hosted` 的扁平 `raw` 期望值）
 - `sag-core/src/api/anthropic.rs` / `sag-core/src/api/responses.rs` — DTO 往返（`json!` ↔ typed）、未知字段经 `extra` 保留、未知联合 tag 落 `Unknown`、弃用字段仍可透传
+- `sag-providers/src/codec/responses.rs` — native reasoning 回放（`reasoning_item_with_ciphertext_replays_exactly_without_fallback_message` / `reasoning_summary_projection_is_not_reencoded_as_assistant_text` / `reasoning_item_explicit_null_fields_survive_json_replay` / `unmodelled_reasoning_shape_replays_without_loss_snapshot`）、角色化 content part（`mixed_content_text_part_is_role_aware_and_never_an_empty_placeholder`，assistant 用 `output_text` + `refusal`）、非 Responses 目标（chat / anthropic codec 的 `native_only_responses_reasoning_is_not_sent_to_*`）、Anthropic 投影（`responses_reasoning_projection_encodes_as_text_not_thinking`）、dispatch 具名 loss 与 IR-only 隐私（`dispatch_chat_reports_native_reasoning_replay_loss_for_chat_target` / `dispatch_chat_warns_on_ir_only_reasoning_sidecar_when_chat_view_clean`）、router outgoing wire（`native_override_chain.rs::responses_native_reasoning_replays_exactly_{non_stream,stream}`、`responses_native_privacy_{masks,blocks,warns}_sidecar_only_field`、`protocol_matrix.rs::cross_lane_fallback_native_responses_fail_then_chat_translated_ok` / `responses_to_anthropic_fallback_orders_tool_result_before_{encrypted_only,readable}_reasoning` / `responses_ingress_chat_upstream_drops_native_reasoning_with_named_loss`）
 - `sag-providers/src/codec/{anthropic,responses}.rs` — typed 化后的 wire 形状断言；无 IR 归宿的 typed 字段经 `decode → ir.raw → encode` 存活（`request_typed_fields_without_ir_home_roundtrip` / `request_typed_echo_fields_roundtrip_through_raw` / `input_message_typed_extras_roundtrip` / `response_typed_fields_without_ir_home_roundtrip`）；`reject_unsupported_keeps_value_layer_messages` 钉住 422 消息与顺序；`tool_choice_allowed_tools_shape_preserved`、`message_item_without_role_defaults_to_user` / `message_item_with_non_string_role_defaults_to_user`、`malformed_values_are_parse_errors_but_unknown_fields_pass`；usage 降级（`usage_degrades_per_field_when_subobject_is_malformed` / `usage_degraded_path_keeps_old_defaults` / `usage_degrades_per_field_when_details_are_ill_typed` / `stream_completed_keeps_usage_when_details_are_ill_typed`）；`parse_faithful` 守护（`tool_use_block_without_input_keeps_wire_shape` / `response_raw_block_without_input_keeps_wire_shape` / `faithful_guard_keeps_well_formed_unions_typed`）
 - `sag-dispatch/src/dispatch/chat/tests.rs` — typed happy path、Anthropic / Responses 两处 schema mismatch 的 lenient 降级（含 `decode_anthropic_response_lenient_path_keeps_unmodelled_fields` 钉住降级不丢字段）、200 送达的上游错误体保留在 `raw`
 - `sag-providers/src/codec/responses.rs` — translated 合成终点帧按 finish reason 分档（`stream_finish_length_emits_incomplete_with_max_output_tokens` / `stream_finish_content_filter_emits_incomplete_with_content_filter` / `stream_finish_stop_emits_completed_without_incomplete_details`），`stream_finish_terminal_frame_is_shared_by_both_entry_points` 钉两入口（`encode_stream_event` / `stream_encoder`）终点帧字节一致
@@ -324,6 +356,7 @@ Provider 新增/编辑表单（`ProviderAddForm.vue` / `ProviderEditForm.vue`）
 - `sag-core/src/http_client.rs` — `pool_connection_constants_match_plan`（钉住 pool 常量）、`pool_options_coexist_with_proxy_and_timeout`（pool 与 proxy/timeout 共存）
 
 ## 变更记录
+- [0012 Responses reasoning item 原位回放与角色化 content part](changes/0012-responses-reasoning-replay-and-role-aware-content.md)
 - [0011 原生流式车道保留 SSE 注释帧](changes/0011-sse-comment-passthrough.md)
 - [0010 Responses 流式 item 载荷保真与已知 bookkeeping 帧不外泄](changes/0010-responses-stream-item-payload-fidelity.md)
 - [0009 Responses 流式终点帧按 finish reason 区分 `response.incomplete`](changes/0009-responses-incomplete-terminal-event.md)

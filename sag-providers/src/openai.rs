@@ -24,6 +24,67 @@ pub struct OpenAiProvider {
     base: Arc<ProviderBase>,
 }
 
+/// Role mapping can turn an encoded assistant message into a non-assistant
+/// role. Assistant `output_text` / `refusal` parts are not valid input content
+/// for other roles; when such a list contains a `refusal`, restore the
+/// pre-change readable text shape (scalar for text-only lists, role-correct
+/// `input_text` parts in mixed lists) while leaving unrelated parts untouched.
+fn demote_refusal_parts_for_non_assistant(content: &mut serde_json::Value) {
+    let serde_json::Value::Array(parts) = content else {
+        return;
+    };
+    if !parts
+        .iter()
+        .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("refusal"))
+    {
+        return;
+    }
+    let text_only = parts.iter().all(|p| {
+        matches!(
+            p.get("type").and_then(|t| t.as_str()),
+            Some("output_text" | "refusal")
+        )
+    });
+    if text_only {
+        let mut text = String::new();
+        for part in parts.iter() {
+            match part.get("type").and_then(|t| t.as_str()) {
+                Some("output_text") => {
+                    text.push_str(part.get("text").and_then(|t| t.as_str()).unwrap_or(""));
+                }
+                Some("refusal") => text.push_str(
+                    part.get("refusal")
+                        .or_else(|| part.get("text"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or(""),
+                ),
+                _ => {}
+            }
+        }
+        *content = serde_json::Value::String(text);
+        return;
+    }
+    for part in parts.iter_mut() {
+        match part.get("type").and_then(|t| t.as_str()) {
+            Some("output_text") => {
+                if let Some(object) = part.as_object_mut() {
+                    object.insert("type".into(), serde_json::json!("input_text"));
+                }
+            }
+            Some("refusal") => {
+                let text = part
+                    .get("refusal")
+                    .or_else(|| part.get("text"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                *part = serde_json::json!({"type": "input_text", "text": text});
+            }
+            _ => {}
+        }
+    }
+}
+
 impl OpenAiProvider {
     /// Create a new OpenAI provider from configuration.
     ///
@@ -354,14 +415,37 @@ impl OpenAiProvider {
         _api_endpoint: &str,
         timeout_secs: u64,
     ) -> sag_core::Result<serde_json::Value> {
-        // role_mappings on input messages (best-effort, native shape).
+        // role_mappings on input **message** items (best-effort, native shape).
+        // Only EasyInputMessage (absent `type`) and exact `"message"` items are
+        // role-mapped. Other typed items (e.g. `reasoning`) are opaque native
+        // replay data: their `role` / `content` / unknown fields must survive
+        // parsed-JSON-identical, and explicit `null` / non-string `type` must
+        // not be treated as a message.
         if self.base.has_role_mappings(ApiKind::Responses)
             && let Some(items) = body.get_mut("input").and_then(|v| v.as_array_mut())
         {
             for item in items.iter_mut() {
+                let is_message = match item.get("type") {
+                    None => true,
+                    Some(serde_json::Value::String(tag)) => tag == "message",
+                    _ => false,
+                };
+                if !is_message {
+                    continue;
+                }
                 if let Some(role) = item.get("role").and_then(|r| r.as_str()).map(String::from)
                     && let Some(mapped) = self.base.role_mapping_for(ApiKind::Responses, &role)
                 {
+                    if role == "assistant"
+                        && mapped != "assistant"
+                        && let Some(content) = item.get_mut("content")
+                    {
+                        // The encoder produced assistant-only parts. Only a
+                        // refusal-bearing list needs the previous readable
+                        // text shape after an existing mapping changes the
+                        // role; unrelated media parts stay untouched.
+                        demote_refusal_parts_for_non_assistant(content);
+                    }
                     item["role"] = serde_json::json!(mapped);
                 }
             }
@@ -1281,5 +1365,29 @@ mod tests {
             }
             other => panic!("expected Upstream, got {other:?}"),
         }
+    }
+    #[test]
+    fn demote_refusal_parts_uses_input_text_and_keeps_unrelated_parts() {
+        let mut mixed = serde_json::json!([
+            {"type": "output_text", "text": "visible"},
+            {"type": "refusal", "refusal": "cannot help"},
+            {"type": "input_image", "image_url": "https://x/a.png"}
+        ]);
+        demote_refusal_parts_for_non_assistant(&mut mixed);
+        assert_eq!(
+            mixed,
+            serde_json::json!([
+                {"type": "input_text", "text": "visible"},
+                {"type": "input_text", "text": "cannot help"},
+                {"type": "input_image", "image_url": "https://x/a.png"}
+            ])
+        );
+
+        let mut text_only = serde_json::json!([
+            {"type": "output_text", "text": "visible"},
+            {"type": "refusal", "refusal": "cannot help"}
+        ]);
+        demote_refusal_parts_for_non_assistant(&mut text_only);
+        assert_eq!(text_only, serde_json::json!("visiblecannot help"));
     }
 }

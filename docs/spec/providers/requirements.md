@@ -53,6 +53,15 @@ Responses API 与 Anthropic Messages API 的请求体/响应体由 `sag_core::ap
 7. **上游响应降级无损**：typed 解析失败时不得报错、也不得丢字段——`stop_details` / `container` 照常还原，未建模字段与未知顶层键全部进 `extra`/`ir.raw`，正文与 usage 仍尽量还原；同一降级路径下 usage 按字段降级，单个类型写错的子对象不得把整包计数归零
 8. **容错输入保留**：input message 的 `role` 缺失或非字符串一律按 `"user"` 兜底后继续 typed 分派，禁止因必填字段不合法而丢弃消息内容
 
+### Responses 请求 reasoning item 回放与角色化 content part
+
+1. **native item 原位回放（JSON 级）**：Responses ingress 的 `input[].type = "reasoning"` 条目（含 `encrypted_content`、空 `summary`、`id` / `status`、可读字段与未知字段）在发往 Responses 上游时以**解析后 JSON 对象**原样回放到历史中的原位置；显式 `null` 不得被归一化成「缺省键」。保真是 JSON 语义级，不含字节顺序 / 数字格式。
+2. **不重复、不合成空消息**：可读文本投影（`summary[].text` 等）只用于非 Responses 目标的文本翻译；Responses 目标不得把同一投影再编码成 assistant 消息，也不得为加密-only item 合成空的 assistant 兜底消息。
+3. **非 Responses 目标不得携带原生数据**：`encrypted_content` / 原生 `id` / `status` / 未知元数据不得出现在 Chat / Anthropic 请求、IR 序列化 / loss 快照、路由 / 会话合成字段或 UI 预览正文中。注意：既有的 opt-in 原始 HTTP 请求体日志（`sag-router/src/middleware/http_log.rs` 的 `debug` 预览 / `trace` 全量）发生在隐私过滤**之前**；provider outgoing body `trace`（`sag-providers/src/base.rs`）发生在 dispatch 隐私处理**之后**，打印的是实际出站 body。二者均属独立既有行为，本变更不改变它们，也不可把它们当作「密文永不入日志」的保证。
+4. **真实丢弃记具名 loss**：Chat / Anthropic 目标无法承载 native-only 回放数据时，必须在**实际尝试**上记录具名 loss（`LossReason::UnsupportedByTarget`，`value = null`，不写密文快照）；成功 native 往返不产生 loss。入口的 Chat 合成投影不记录该 loss，以免 native 路由误报。
+5. **content part 按角色选型**：Responses 消息的 actual text part 在 assistant 角色下为 `output_text`，其余角色为 `input_text`；仅在有实际文本时添加 text part，不得在混排内容前合成空 `input_text` 占位；纯文本消息保留既有 scalar `content` 形态。仅 assistant 的 `refusal` part 作为独立、可表示的 part 保留（不得回退为普通 text）；user / developer / system 消息与顶层 `instructions` 中的 refusal 维持既有文本归一化（system 仍可 lift，不产生 loss）。Chat / Anthropic 出站将 assistant refusal 的可读内容投影为普通 `text`，不得把 Responses 形状的 part 原样注入外协议。既有 `role_mappings` 把 assistant 改成非 assistant 角色时，refusal 承载的内容按旧文本形态降级（纯文本列表回 scalar，混排列表用 role-correct `input_text`，其他 part 不动）。
+6. **隐私边界**：native reasoning 的可读字段（`summary` / `content` / 未知字段）照常参与脱敏扫描；仅识别到的 string / `null` `encrypted_content` 作为密文不扫描（不扩展全局 `UNSCANNED_KEYS`，也不改变 media 的既有例外）。dispatch 对启用模式必须同时扫描 IR，不能因合成 Chat 视图为 `Clean` / `Detected` 而跳过 IR-only 字段；命中计数按视图分别报告，密文 / 明文敏感性不变。
+
 ### 响应翻译（Anthropic → OpenAI）
 
 - `content` 块映射：`text` → `text`，`tool_use` → `tool_calls`
@@ -65,6 +74,7 @@ Responses API 与 Anthropic Messages API 的请求体/响应体由 `sag_core::ap
 - 例如 `{ "developer" = "system" }` 将 developer 消息转为 system 消息
 - 大小写敏感
 - 空映射时零开销（不额外遍历）
+- **Responses native 透传链只改写 message items**：`type` 缺省（EasyInput）或严格为字符串 `"message"` 的条目才参与映射与 refusal 文本降级；`reasoning` 等其他 typed item 的 `role` / `content` / 未知字段保持原样，显式 `null` / 非字符串 `type` 也不当作 message
 - 可在管理面板 Provider 新增/编辑表单的 Advanced tab 中通过 Role Mappings 键值编辑器维护（无需手工编辑配置文件）
 
 > **Anthropic 边界情况**：Anthropic 仅接受单条 system prompt。如果映射后产生多条 system 消息，只有第一条生效，其余被丢弃。
@@ -163,6 +173,7 @@ Responses API 与 Anthropic Messages API 的请求体/响应体由 `sag_core::ap
 
 ## 变更记录
 
+- [0012 Responses reasoning item 原位回放与角色化 content part](changes/0012-responses-reasoning-replay-and-role-aware-content.md)
 - [0011 原生流式车道保留 SSE 注释帧](changes/0011-sse-comment-passthrough.md)
 - [0010 Responses 流式 item 载荷保真与已知 bookkeeping 帧不外泄](changes/0010-responses-stream-item-payload-fidelity.md)
 - [0009 Responses 流式终点帧按 finish reason 区分 `response.incomplete`](changes/0009-responses-incomplete-terminal-event.md)

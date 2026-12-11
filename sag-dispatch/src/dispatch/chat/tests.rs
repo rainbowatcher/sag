@@ -1934,6 +1934,66 @@ async fn dispatch_chat_restores_ir_only_placeholders() {
     }
 }
 
+/// Privacy `warn` mode: a sensitive value that exists **only** in the native
+/// Responses reasoning sidecar (an IR-only field the synthesized Chat view
+/// never holds) must still be detected and warned about. The request remains
+/// untouched (warn forwards unchanged), and no plaintext enters the warning.
+#[tokio::test]
+async fn dispatch_chat_warns_on_ir_only_reasoning_sidecar_when_chat_view_clean() {
+    let email = "sidecar-only@example.com";
+    let mock = Arc::new(MockProvider::new("openai"));
+    mock.push_chat(ChatBehavior::Ok(build_response("gpt-4o", None)));
+    let state = build_state_with_privacy(
+        vec![mock.clone()],
+        sag_config::PrivacyConfig {
+            enabled: true,
+            mode: sag_config::PrivacyMode::Warn,
+            ..Default::default()
+        },
+    )
+    .await;
+    let rt = crate::testing::test_dispatch_runtime();
+    let req = build_request("gpt-4o", false);
+    let targets = vec![target("openai", "gpt-4o", 0)];
+    let mut errors = Vec::new();
+
+    let mut ir = ChatCompletionsCodec::decode_request(&req);
+    ir.messages.push(sag_core::IrMessage {
+        role: sag_core::IrRole::Assistant,
+        content: Vec::new(),
+        native_responses_reasoning: vec![json!({
+            "type": "reasoning",
+            "summary": [],
+            "encrypted_content": "ciphertext",
+            "future_field": {"note": email}
+        })],
+        ..Default::default()
+    });
+
+    let capture = CapturedEvents::default();
+    let guard = tracing::subscriber::set_default(capture.clone());
+    let mut ctx = make_ctx(&state, &rt, &req, &targets, false, &mut errors);
+    ctx.ir = Some(&ir);
+    let resp = dispatch_chat(ctx).await;
+    drop(guard);
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let warns = capture.matching("privacy: sensitive values detected");
+    assert_eq!(
+        warns.len(),
+        1,
+        "IR-only sidecar hit must produce exactly one warning: {warns:?}"
+    );
+    assert!(
+        warns[0].contains("email=1"),
+        "warning must carry the detector count: {warns:?}"
+    );
+    assert!(
+        !warns[0].contains(email),
+        "warning must never contain the plaintext: {warns:?}"
+    );
+}
+
 #[tokio::test]
 async fn dispatch_chat_streaming_success() {
     let mock = Arc::new(MockProvider::new("openai"));
@@ -4085,6 +4145,65 @@ async fn dispatch_chat_call_log_carries_entry_loss_seed() {
     assert!(
         summary.contains("entry_field:unsupported_by_ir"),
         "summary must include the entry_loss field/reason: {summary}"
+    );
+}
+
+/// Native-only Responses replay data must be reported as a named loss on the
+/// **actual** Chat attempt, with a null value snapshot (never the ciphertext).
+/// The synthetic Chat projection built by `routes.rs` must not seed this loss
+/// (a native Responses route therefore reports none).
+#[tokio::test]
+async fn dispatch_chat_reports_native_reasoning_replay_loss_for_chat_target() {
+    let mock = Arc::new(MockProvider::new("openai"));
+    mock.push_chat(ChatBehavior::Ok(build_response("gpt-4o", None)));
+    let state = build_state(vec![mock.clone()]).await;
+    let rt = crate::testing::test_dispatch_runtime();
+    let req = build_request("gpt-4o", false);
+    let targets = vec![target("openai", "gpt-4o", 0)];
+    let mut errors = Vec::new();
+
+    let mut ir = ChatCompletionsCodec::decode_request(&req);
+    ir.messages.push(sag_core::IrMessage {
+        role: sag_core::IrRole::Assistant,
+        content: vec![sag_core::IrContentBlock::Reasoning {
+            text: "thinking".into(),
+        }],
+        native_responses_reasoning: vec![json!({
+            "type": "reasoning",
+            "summary": [],
+            "encrypted_content": "secret-ciphertext"
+        })],
+        ..Default::default()
+    });
+    assert_eq!(ir.native_reasoning_replay_losses().len(), 1);
+
+    let mut ctx = make_ctx(&state, &rt, &req, &targets, false, &mut errors);
+    ctx.ir = Some(&ir);
+    let resp = dispatch_chat(ctx).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    state.collector.flush().await;
+    let logs = state
+        .collector
+        .store()
+        .query_logs(sag_analytics::LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1, "success must write one CallLog row");
+    let summary = logs[0]
+        .loss_summary
+        .as_deref()
+        .expect("a Chat target must report the native replay loss");
+    assert!(
+        summary.contains("messages[1].native_responses_reasoning[0]:unsupported_by_target"),
+        "summary must name the replay loss: {summary}"
+    );
+    assert!(
+        !summary.contains("secret-ciphertext"),
+        "ciphertext must never reach the loss summary: {summary}"
     );
 }
 

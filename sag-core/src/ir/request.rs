@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::loss::LossInventory;
+use super::loss::{LossEntry, LossInventory};
 
 /// 消息角色。已知角色按 snake_case 字符串序列化；`Other` 保留原词。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -83,6 +83,12 @@ pub enum IrContentBlock {
     },
     Audio {
         data: Value,
+    },
+    /// Responses `refusal` output content part (assistant history). Native
+    /// Responses encodes it back as `{"type":"refusal"}`; foreign protocols
+    /// project it to plain text.
+    Refusal {
+        text: String,
     },
     ToolUse {
         id: String,
@@ -170,10 +176,78 @@ pub struct IrMessage {
     pub tool_calls: Vec<IrToolCall>,
     /// 该消息无法映射的原始字段
     pub raw: Map<String, Value>,
+    /// Responses `input[]` 中 `reasoning` item 的**解析后 JSON 对象**快照
+    /// （JSON 语义级保真：显式 `null`、未知/未来字段与空 `summary` 都在，
+    /// key 顺序与数字/转义格式不再保留），仅由 Responses 解码器填写。
+    ///
+    /// `#[serde(skip)]` 是安全边界：客户端 JSON（Chat/Responses 的
+    /// `extra`）反序列化时永远填不进来，因此不会被伪造；IR 序列化（日志、
+    /// 测试快照）也不会把 `encrypted_content` 带出去。
+    ///
+    /// 该字段是 native-only 数据：只有 Responses 编码器能消费；Chat /
+    /// Anthropic 编码器忽略它，由 dispatch 记录
+    /// [`IrRequest::native_reasoning_replay_losses`]。`content` 上的
+    /// [`IrContentBlock::Reasoning`] 只是给其他协议用的可读文本投影，
+    /// 不得与这里的原样 item 重复下发。
+    #[serde(skip)]
+    pub native_responses_reasoning: Vec<Value>,
+}
+
+impl IrMessage {
+    /// 只承载 native-only 回放数据、没有任何可投影内容的消息
+    /// （例如只有 `encrypted_content`、`summary: []` 的 reasoning item）。
+    /// 这种消息在非 Responses 目标上不应生成空的 assistant 兜底消息。
+    pub fn is_native_reasoning_only(&self) -> bool {
+        !self.native_responses_reasoning.is_empty()
+            && self.content.is_empty()
+            && self.tool_calls.is_empty()
+            && self.name.is_none()
+            && self.raw.is_empty()
+    }
+
+    /// 该消息除了 native item 之外只剩对它们的可读文本投影
+    /// （`Reasoning` blocks），没有独立语义。Responses 编码器已经原位回放
+    /// native item，不能再把投影重复编码成 assistant 消息；但投影本身在
+    /// Chat / Anthropic 目标上仍需下发，所以它不等于
+    /// [`Self::is_native_reasoning_only`]。
+    pub fn is_native_reasoning_projection(&self) -> bool {
+        !self.native_responses_reasoning.is_empty()
+            && self
+                .content
+                .iter()
+                .all(|block| matches!(block, IrContentBlock::Reasoning { .. }))
+            && self.tool_calls.is_empty()
+            && self.name.is_none()
+            && self.raw.is_empty()
+    }
+}
+
+impl IrRequest {
+    /// native-only 回放数据（Responses reasoning item）在无法承载它的目标上
+    /// 的具名 loss 条目。`value` 固定为 `Value::Null`：`encrypted_content`
+    /// 密文/原生元数据不得进入日志或 CallLog 的 `loss_summary` 快照。
+    ///
+    /// Responses 目标应直接回放这些 item，因此 **不** 调用本函数（成功
+    /// native 往返不产生 loss）。
+    pub fn native_reasoning_replay_losses(&self) -> Vec<LossEntry> {
+        let mut out = Vec::new();
+        for (mi, msg) in self.messages.iter().enumerate() {
+            for (ri, _) in msg.native_responses_reasoning.iter().enumerate() {
+                out.push(LossEntry {
+                    scope: super::loss::LossScope::Message,
+                    field: format!("messages[{mi}].native_responses_reasoning[{ri}]"),
+                    reason: super::loss::LossReason::UnsupportedByTarget,
+                    value: Value::Null,
+                });
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::loss::LossReason;
     use super::*;
 
     #[test]
@@ -292,6 +366,7 @@ mod tests {
                     index: Some(0),
                 }],
                 raw: Map::new(),
+                native_responses_reasoning: Vec::new(),
             }],
             sampling: Sampling {
                 temperature: Some(0.2),
@@ -330,5 +405,65 @@ mod tests {
         let json = serde_json::to_value(&req).unwrap();
         let back: IrRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn native_reasoning_sidecar_is_not_forgeable_and_yields_named_loss() {
+        let item = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "status": "completed",
+            "summary": [],
+            "encrypted_content": "ciphertext",
+            "future_field": {"nested": null}
+        });
+        let mut msg = IrMessage {
+            role: IrRole::Assistant,
+            ..Default::default()
+        };
+        msg.native_responses_reasoning.push(item.clone());
+        let req = IrRequest {
+            messages: vec![msg],
+            ..Default::default()
+        };
+
+        // Serialization is skipped: neither client-forged JSON nor log/IR
+        // snapshots can carry the ciphertext.
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json["messages"][0]
+                .get("native_responses_reasoning")
+                .is_none(),
+            "sidecar must not be serialized: {json}"
+        );
+        let back: IrRequest = serde_json::from_value(json).unwrap();
+        assert!(back.messages[0].native_responses_reasoning.is_empty());
+        let forged: IrRequest = {
+            let base = IrRequest {
+                messages: vec![IrMessage {
+                    role: IrRole::Assistant,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut forged_json = serde_json::to_value(&base).unwrap();
+            forged_json["messages"][0]["native_responses_reasoning"] =
+                serde_json::json!([{"type": "reasoning"}]);
+            serde_json::from_value(forged_json).unwrap()
+        };
+        assert!(
+            forged.messages[0].native_responses_reasoning.is_empty(),
+            "client JSON must never populate the native-only sidecar"
+        );
+
+        let losses = req.native_reasoning_replay_losses();
+        assert_eq!(losses.len(), 1);
+        assert_eq!(losses[0].field, "messages[0].native_responses_reasoning[0]");
+        assert_eq!(losses[0].reason, LossReason::UnsupportedByTarget);
+        assert_eq!(
+            losses[0].value,
+            Value::Null,
+            "ciphertext must not be snapshotted into a loss entry"
+        );
     }
 }
