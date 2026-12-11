@@ -121,7 +121,9 @@ pub async fn update_settings(
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{build_state_with_proxy, one_provider_config, test_app, test_provider};
+    use crate::test_utils::{
+        build_state_with_proxy_shared_pool, one_provider_config, test_app, test_provider,
+    };
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -161,9 +163,12 @@ mod tests {
     #[tokio::test]
     async fn get_settings_returns_current_proxy_url() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state =
-            build_state_with_proxy(providers, routes, Some("http://proxy.example:8080".into()))
-                .await;
+        let state = build_state_with_proxy_shared_pool(
+            providers,
+            routes,
+            Some("http://proxy.example:8080".into()),
+        )
+        .await;
         let app = test_app(state);
 
         let req = Request::builder()
@@ -180,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn get_settings_returns_null_when_no_proxy() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         let app = test_app(state);
 
         let req = Request::builder()
@@ -197,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn put_settings_sets_proxy_url() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":"http://proxy.example:8080"}"#).await;
@@ -212,9 +217,12 @@ mod tests {
     #[tokio::test]
     async fn put_settings_empty_string_clears_proxy() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state =
-            build_state_with_proxy(providers, routes, Some("http://proxy.example:8080".into()))
-                .await;
+        let state = build_state_with_proxy_shared_pool(
+            providers,
+            routes,
+            Some("http://proxy.example:8080".into()),
+        )
+        .await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":""}"#).await;
@@ -229,9 +237,12 @@ mod tests {
     #[tokio::test]
     async fn put_settings_null_clears_proxy() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state =
-            build_state_with_proxy(providers, routes, Some("http://proxy.example:8080".into()))
-                .await;
+        let state = build_state_with_proxy_shared_pool(
+            providers,
+            routes,
+            Some("http://proxy.example:8080".into()),
+        )
+        .await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":null}"#).await;
@@ -246,7 +257,7 @@ mod tests {
     #[tokio::test]
     async fn put_settings_invalid_url_is_400() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":"not a url"}"#).await;
@@ -262,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn put_settings_unsupported_scheme_is_400() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":"ftp://proxy.example"}"#).await;
@@ -280,9 +291,12 @@ mod tests {
         // clearing it must fail with 400 (not 500) and leave config intact.
         let mut providers = HashMap::new();
         providers.insert("openai".into(), enabled_provider());
-        let state =
-            build_state_with_proxy(providers, vec![], Some("http://proxy.example:8080".into()))
-                .await;
+        let state = build_state_with_proxy_shared_pool(
+            providers,
+            vec![],
+            Some("http://proxy.example:8080".into()),
+        )
+        .await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":null}"#).await;
@@ -306,7 +320,7 @@ mod tests {
         // goes through the coordinator's registry diff rather than writing
         // config directly.
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         let app = test_app(state.clone());
 
         let response = put_settings(&app, r#"{"proxy_url":"http://proxy.example:8080"}"#).await;
@@ -325,7 +339,7 @@ mod tests {
     #[tokio::test]
     async fn get_settings_returns_empty_api_keys_when_auth_absent() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         // The shared fixture ships with a default key; clear it so this test
         // exercises the "no auth configured" path.
         {
@@ -348,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn put_settings_manages_api_keys() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         let app = test_app(state.clone());
 
         // Install keys.
@@ -377,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn put_settings_blank_api_key_is_400() {
         let (providers, routes) = one_provider_config("openai", vec![]);
-        let state = build_state_with_proxy(providers, routes, None).await;
+        let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
         // Start from "no auth" so a rejected mutation cannot leave a fixture
         // default key looking like a successful commit.
         {
@@ -404,7 +418,7 @@ mod tests {
         // gateway_auth that authenticates a blank credential.
         for blank in ["", "   "] {
             let (providers, routes) = one_provider_config("openai", vec![]);
-            let state = build_state_with_proxy(providers, routes, None).await;
+            let state = build_state_with_proxy_shared_pool(providers, routes, None).await;
             // A pre-existing usable key proves the rejected mutation leaves
             // the committed config untouched (it must not be cleared either).
             {

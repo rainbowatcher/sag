@@ -12,9 +12,9 @@
 
 ### 后端 (Rust)
 - `just build` — 构建 release
-- `just test-rust` — 仅 Rust 测试（无参数时默认 `--tests`，跳过 doc test）
+- `just test-rust` — 仅 Rust **全量**测试（无参数时默认 `--tests`，跳过 doc test；另外固定再跑一遍 `-p sag-gateway --features embed-ui`，故需要 `sag-ui/dist/`）
 - `just test-rust --doc` — 仅文档测试
-- `just test-crate sag-config` — 单个 crate 的测试
+- `just test-crate sag-config` — 单个 crate 的**全部**测试（包级，含 doc test）
 - `just clippy` — 仅 clippy
 - `just run` / `just run-release` — 以 debug / release 模式运行网关（经 `scripts/dev_env.py` 注入 `.dev/xdg/` 的 `XDG_*` 覆盖，不碰生产数据）
 - `just dev` — 通过 `scripts/dev.py` 同时启动前后端（后端同样注入 `.dev/xdg/`）
@@ -26,7 +26,19 @@
 - `just ui-lint` — oxlint 检查（`just lint` 的子步骤）
 - `just ui-typecheck` — vue-tsc 类型检查（`just lint` 的子步骤）
 - `just ui-fmt` — oxfmt 格式化（`just fmt` 的子步骤）
-- `just ui-test` — 前端测试（`just test` 的子步骤）
+- `just ui-test` — 前端测试（迭代时跑这个；`just test` 的子步骤）
+
+### 测试节奏：聚焦迭代 → 集成阶段全量
+
+- **迭代时**直接调 `cargo test` 并带过滤，不经 `just`：
+  - 单元测试按模块路径过滤：`cargo test -p sag-dispatch --lib dispatch::resolve::tests`
+  - 集成测试按 target 过滤：`cargo test -p sag-router --test systemone_ingress`
+  - 特性门控的网关用例必须显式开特性：`cargo test -p sag-gateway --features embed-ui --bin sag ui_routes::tests`（需先 `just ui-build` 产出 `sag-ui/dist/`）
+- `just test-rust -p …` **不是**聚焦入口：`justfile` 的 `test-rust` 固定跑两条 `cargo test`，你的参数会原样追加到第二条 `-p sag-gateway --features embed-ui` 上（如 `just test-rust -p sag-config` 会连网关一起跑），用 `cargo test` 直接过滤。
+- `just test-crate <crate>` 是包级入口（`cargo test -p <crate>`，跑该包所有 target 含 doc test）：适合单 crate 收尾，不适合单测级迭代。
+- **按依赖面扩大范围**：改动共享层（`sag-core` / `sag-config` / IR、trait、公开签名）时，把受影响的下游 crate 一并聚焦测（如改 `sag-dispatch` 后补 `cargo test -p sag-router`），再决定是否升全量。
+- **别把零测试当通过**：过滤串写错时 cargo 仍 exit 0 并打 `0 passed; 0 filtered out`。先用 `cargo test -p <crate> --lib <过滤> -- --list` 确认命中数（如 `28 tests, 0 benchmarks`）。
+- **集成阶段 / 准备提交时**才跑全量：`just verify`（fmt-check + lint + Rust/前端/scripts 测试），或单轨 `just verify-rust` / `just verify-ui`；提交门禁由 pre-commit hook 复查同三条轨（见「重要规则 → Git」），不需要手工先跑一遍。
 
 ## 代码规范
 
@@ -38,8 +50,8 @@
   - **单元测试**: 放在 `src/` 文件中，通过 `#[cfg(test)] mod tests` 内联于被测模块底部。只测试当前模块的内部细节，不依赖外部资源（文件系统、网络、环境变量、config handle）。使用 `test_dispatch_runtime()` 或 `test_app_state()` 等内存 fixture
   - **集成测试**: 放在 crate 级 `tests/` 目录下（如 `sag-router/tests/auth_regression.rs`）。测试跨模块的公共 API 或完整请求生命周期，允许配置文件和端到端请求
   - **何时写哪个**: 逻辑正确性验证 → 单元测试（内联）；跨模块协作 / 完整流程 / admin API → 集成测试（`tests/` 目录）
-- **验证 codebase**: 使用 `just test`（Rust 默认只跑单元/集成测试、跳过 doc test，并附带前端测试）；只跑 Rust 用 `just test-rust`，需要 doc test 时用 `just test-rust --doc`
-- **当前仓库现状**: 无 doc test、无 examples、无 bin 测试
+- **验证 codebase**: 迭代时用上面「测试节奏」里的聚焦 `cargo test -p …`；集成阶段 / 准备提交时才跑 `just verify`（全量）或 `just verify-rust`（只 Rust）。`just test` 是「Rust + 前端 + scripts 全量」，不是每次改动的默认入口；需要 doc test 时用 `just test-rust --doc`
+- **当前仓库现状**: 无 examples；暂无会执行的 doc test；bin 测试仅 `sag-gateway` 的 `--bin sag`（含 `ui_routes` 时需 `--features embed-ui`）
 - **共享状态**: `AppState` 使用 `Arc<RwLock<...>>` + `ConfigHandle`
 - **Provider 模式**: `#[async_trait] pub trait LlmProvider`，通过 `Arc<dyn LlmProvider>` 存储
 - **导入顺序**: 标准库 → 外部 crate → 内部 crate, 空行分组
@@ -52,7 +64,7 @@
 - **状态管理**: Pinia (composition API 风格)
 - **样式**: Tailwind CSS utility 类, 不使用 scoped CSS
 - **路径别名**: `@/` 映射到 `src/`
-- **验证**: 改动 `.ts` / `.vue` 后跑 `just lint`（oxlint + vue-tsc）与 `just test`（含前端测试）；pre-commit hook 会自动执行 `just verify-ui`
+- **验证**: 改动 `.ts` / `.vue` 后迭代跑 `just ui-test`，收尾跑 `just verify-ui`（只含前端轨；`just lint` 会连 Rust clippy 一起跑）；pre-commit hook 会自动执行 `just verify-ui`
 
 ## 重要规则
 

@@ -1869,7 +1869,15 @@ mod tests {
         };
         let handle = sag_config::ConfigHandle::from_config(config);
         let provider_registry = sag_state::testing::build_provider_registry(&handle, false).await;
-        let state = sag_state::testing::test_app_state(handle, provider_registry).await;
+        // One migrated in-memory analytics pool for the legacy call-log
+        // collector, the formal event writer and the query engine — the
+        // production wiring (`CallLogCollector::new_shared`). The loop tests
+        // behind these SystemOne builders assert on `call_logs`
+        // (`logs.is_empty()` / exactly one `__no_route__`), and the legacy
+        // collector stays the only writer of that table, so sharing the pool
+        // changes no expectation while skipping a second DB bootstrap
+        // (migrations + schema repair + view refresh) per fixture.
+        let state = sag_state::testing::test_app_state_shared_pool(handle, provider_registry).await;
         (state, DispatchRuntime::default())
     }
 
@@ -1956,7 +1964,10 @@ mod tests {
         };
         let handle = sag_config::ConfigHandle::from_config(config);
         let provider_registry = sag_state::testing::build_provider_registry(&handle, false).await;
-        let state = sag_state::testing::test_app_state(handle, provider_registry).await;
+        // Same shared-pool fixture as `build_state_with_pipeline` (see the
+        // rationale there); the tests behind this builder only observe
+        // `call_logs`.
+        let state = sag_state::testing::test_app_state_shared_pool(handle, provider_registry).await;
         (state, DispatchRuntime::default())
     }
 

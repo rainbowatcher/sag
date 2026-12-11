@@ -32,6 +32,45 @@ pub(crate) async fn build_state_with_proxy(
     routes: Vec<RouteConfig>,
     proxy_url: Option<String>,
 ) -> AppState {
+    assemble_state(providers, routes, proxy_url, FixtureAnalytics::Separate).await
+}
+
+/// Same as [`build_state_with_proxy`], but wired like the production
+/// analytics stack: the legacy call-log collector shares the fixture's
+/// single migrated in-memory analytics pool with the formal event writer and
+/// the query engine instead of opening a second `:memory:` database (see
+/// [`sag_state::testing::test_app_state_shared_pool`]).
+///
+/// Opt-in for fixtures whose tests never assert the legacy-vs-formal pool
+/// separation; it saves one SQLite bootstrap (migrations, schema repair, view
+/// refresh) per fixture. Tests that query `call_logs` are unaffected — the
+/// legacy collector is still the only writer of that table.
+pub(crate) async fn build_state_with_proxy_shared_pool(
+    providers: HashMap<String, ProviderConfig>,
+    routes: Vec<RouteConfig>,
+    proxy_url: Option<String>,
+) -> AppState {
+    assemble_state(providers, routes, proxy_url, FixtureAnalytics::SharedPool).await
+}
+
+/// Analytics fixture wiring for [`assemble_state`].
+#[derive(Clone, Copy)]
+enum FixtureAnalytics {
+    /// [`build_state_with_proxy`]: legacy call-log collector on its own
+    /// second `:memory:` DB (the historical default).
+    Separate,
+    /// [`build_state_with_proxy_shared_pool`]: one pool for legacy collector,
+    /// formal event writer and query engine.
+    SharedPool,
+}
+
+/// Common assembly for the in-memory fixtures above.
+async fn assemble_state(
+    providers: HashMap<String, ProviderConfig>,
+    routes: Vec<RouteConfig>,
+    proxy_url: Option<String>,
+    analytics: FixtureAnalytics,
+) -> AppState {
     let config = GatewayConfig {
         providers,
         routes,
@@ -40,7 +79,14 @@ pub(crate) async fn build_state_with_proxy(
     };
     let handle = ConfigHandle::from_config(config);
     let provider_registry = sag_state::testing::build_provider_registry(&handle, false).await;
-    sag_state::testing::test_app_state(handle, provider_registry).await
+    match analytics {
+        FixtureAnalytics::Separate => {
+            sag_state::testing::test_app_state(handle, provider_registry).await
+        }
+        FixtureAnalytics::SharedPool => {
+            sag_state::testing::test_app_state_shared_pool(handle, provider_registry).await
+        }
+    }
 }
 
 /// Build an `AppState` whose config handle is **file-backed** at `path`

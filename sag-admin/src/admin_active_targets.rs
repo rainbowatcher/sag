@@ -378,7 +378,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use sag_config::{RouteConfig, RouteTarget};
-    use sag_state::testing::{build_provider_registry, test_app_state};
+    use sag_state::testing::{build_provider_registry, test_app_state_shared_pool};
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
     use tower::ServiceExt;
@@ -439,7 +439,7 @@ mod tests {
         };
         let handle = sag_config::ConfigHandle::from_config(config);
         let registry = build_provider_registry(&handle, true).await;
-        test_app_state(handle, registry).await
+        test_app_state_shared_pool(handle, registry).await
     }
 
     fn target(provider: &str, real_model: Option<&str>, priority: u32) -> RouteTarget {
@@ -823,7 +823,7 @@ mod tests {
         };
         let handle = sag_config::ConfigHandle::from_config(config);
         let registry = build_provider_registry(&handle, true).await;
-        let state = test_app_state(handle, registry).await;
+        let state = test_app_state_shared_pool(handle, registry).await;
         state.active_targets.write().await.insert(
             "gpt-4o".into(),
             ActiveTargetEntry::new(
@@ -1236,7 +1236,7 @@ mod tests {
         };
         let handle = sag_config::ConfigHandle::from_config(config);
         let registry = build_provider_registry(&handle, true).await;
-        let state = test_app_state(handle, registry).await;
+        let state = test_app_state_shared_pool(handle, registry).await;
         state.fill_first_orders.write().await.insert(
             "gpt-4o".into(),
             sag_state::CachedOrder {

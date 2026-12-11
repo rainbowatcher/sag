@@ -673,29 +673,93 @@ pub mod testing {
     use super::AppState;
     use super::ConfigMutationCoordinator;
 
+    /// How the legacy [`AppState::collector`] is backed by [`assemble`].
+    enum LegacyCollectorPool {
+        /// Historical fixture default: the legacy store opens its **own**
+        /// second `:memory:` database (a second `sqlx::migrate!` run), so
+        /// legacy call logs and formal analytics events never share a DB.
+        Separate,
+        /// Production wiring: the legacy store shares the fixture's single
+        /// migrated `:memory:` pool with the formal event writer / query
+        /// engine
+        /// ([`CallLogCollector::new_shared`](sag_analytics::CallLogCollector::new_shared)) —
+        /// one DB, one migrations run. See [`test_app_state_shared_pool`].
+        SharedPool,
+    }
+
     /// Build an [`AppState`] with the given config and provider registry,
-    /// backed by in-memory analytics collectors (legacy call-log collector
-    /// plus the formal event collector over a shared in-memory pool — the
-    /// same writer + registry pool wiring the production assembly uses).
+    /// backed by in-memory analytics collectors. The formal event collector
+    /// and the query engine share one migrated `:memory:` pool; the legacy
+    /// call-log collector keeps its own second `:memory:` database.
+    ///
+    /// Assertions that distinguish legacy call logs from formal analytics
+    /// rows rely on that separation, so this default stays unchanged. Fixtures
+    /// that never observe the difference should use
+    /// [`test_app_state_shared_pool`] instead (one fewer DB bootstrap).
     pub async fn test_app_state(
         config: ConfigHandle,
         providers: Arc<RwLock<HashMap<String, Arc<dyn sag_providers::LlmProvider>>>>,
+    ) -> AppState {
+        assemble(config, providers, LegacyCollectorPool::Separate).await
+    }
+
+    /// Build an [`AppState`] exactly like [`test_app_state`], except that the
+    /// legacy call-log collector is built over the **same** migrated
+    /// `:memory:` pool as the formal event writer and the query engine — the
+    /// production wiring (`sag-gateway`'s `load_analytics_stack`), and one
+    /// fewer SQLite bootstrap (migrations, schema repair, view refresh) per
+    /// fixture.
+    ///
+    /// Opt-in, not the default: sharing the pool means `call_logs` and the
+    /// formal analytics tables live in one database. Any test that asserts on
+    /// `call_logs` still sees exactly the rows the legacy collector wrote
+    /// (nothing else writes that table), but a test that deliberately keeps
+    /// the two stores apart must keep using [`test_app_state`].
+    ///
+    /// The shared `:memory:` pool is single-connection
+    /// (`open_analytics_pool` pins `max_connections = 1` for `:memory:`), so
+    /// a fixture that blocks the pool while awaiting a legacy call-log flush
+    /// would deadlock; such tests build a private pool of their own instead.
+    #[doc(hidden)]
+    pub async fn test_app_state_shared_pool(
+        config: ConfigHandle,
+        providers: Arc<RwLock<HashMap<String, Arc<dyn sag_providers::LlmProvider>>>>,
+    ) -> AppState {
+        assemble(config, providers, LegacyCollectorPool::SharedPool).await
+    }
+
+    /// Common [`AppState`] assembly for the two in-memory fixtures above.
+    async fn assemble(
+        config: ConfigHandle,
+        providers: Arc<RwLock<HashMap<String, Arc<dyn sag_providers::LlmProvider>>>>,
+        legacy_pool: LegacyCollectorPool,
     ) -> AppState {
         let coordinator = Arc::new(ConfigMutationCoordinator::new(
             config.clone(),
             providers.clone(),
         ));
-        // Shared in-memory pool with migrations applied, shared between
-        // the event writer, the identity registry and the query engine.
+        // In-memory pool with migrations applied, shared between the
+        // event writer, the identity registry and the query engine (and,
+        // for the shared-pool variant, the legacy store too).
         let pool = sag_analytics::open_analytics_pool(":memory:")
             .await
             .unwrap();
         let analytics_query = sag_analytics::AnalyticsQueryEngine::new(pool.clone());
+        let collector = match legacy_pool {
+            LegacyCollectorPool::Separate => {
+                sag_analytics::CallLogCollector::new_memory().await.unwrap()
+            }
+            LegacyCollectorPool::SharedPool => {
+                sag_analytics::CallLogCollector::new_shared(pool.clone())
+                    .await
+                    .unwrap()
+            }
+        };
         AppState {
             config,
             providers,
             coordinator,
-            collector: Arc::new(sag_analytics::CallLogCollector::new_memory().await.unwrap()),
+            collector: Arc::new(collector),
             event_collector: Arc::new(sag_analytics::EventCollector::new(
                 sag_analytics::EventWriter::new(pool),
             )),

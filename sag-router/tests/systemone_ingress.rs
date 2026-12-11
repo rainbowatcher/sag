@@ -16,11 +16,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use sag_config::{
     ApiConfig, ConfigHandle, GatewayAuthConfig, GatewayConfig, KeyStrategy, Pipeline,
@@ -63,6 +65,220 @@ async fn respond_json(stream: &mut tokio::net::TcpStream, body: &str) {
     stream.write_all(body.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
     let _ = stream.shutdown().await;
+}
+
+// ── negative-only upstream ────────────────────────────────────────
+
+/// How long a negative upstream is watched once the response has completed.
+/// This is the pre-existing 300 ms observation window, kept unchanged so a
+/// *detached* (fire-and-forget) upstream attempt spawned around response time
+/// still has time to run and be seen.
+const NEGATIVE_WINDOW: Duration = Duration::from_millis(300);
+
+/// Progress deadline for the positive probe's accept + request-line read.
+/// Diagnostic only: it keeps a broken probe from hanging and stays well below
+/// the fixture's 10 s provider timeout. It does not relax [`NEGATIVE_WINDOW`].
+const PROBE_PROGRESS_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Bound on joining the aborted dispatch while cleaning up the probe.
+const PROBE_CLEANUP_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Cap on the request line the probe buffers (a chat request head is shorter).
+const PROBE_LINE_CAP: usize = 512;
+
+/// A loopback listener used to prove an upstream is *never* contacted.
+///
+/// Unlike [`spawn_server_capturing`] nothing ever accepts, so a connection that
+/// completes its TCP handshake stays queued and observable. That is strictly
+/// stronger than waiting for request *bytes*: a connection opened without any
+/// payload fails the test instead of looking like silence.
+struct NegativeUpstream {
+    addr: std::net::SocketAddr,
+    listener: tokio::net::TcpListener,
+}
+
+impl NegativeUpstream {
+    async fn bind() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        Self { addr, listener }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Watch for `window`, returning the accepted connection and its peer.
+    /// `None` means the upstream stayed unreachable for the whole window.
+    ///
+    /// `accept` is cancel-safe, so the timeout drops the pending accept, not a
+    /// connection that already arrived. Awaiting the timer yields to the
+    /// runtime, which is what gives a detached attempt the chance to run.
+    async fn stream_within(
+        &self,
+        window: Duration,
+    ) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        match tokio::time::timeout(window, self.listener.accept()).await {
+            Ok(Ok(accepted)) => Some(accepted),
+            Ok(Err(e)) => panic!("negative upstream {}: accept failed: {e}", self.addr),
+            Err(_elapsed) => None,
+        }
+    }
+
+    /// Like [`Self::stream_within`], keeping only the peer address.
+    async fn contacted_within(&self, window: Duration) -> Option<std::net::SocketAddr> {
+        self.stream_within(window).await.map(|(_stream, peer)| peer)
+    }
+
+    /// Assert the upstream stayed unreachable for [`NEGATIVE_WINDOW`].
+    async fn assert_not_contacted(&self, context: &str) {
+        if let Some(peer) = self.contacted_within(NEGATIVE_WINDOW).await {
+            panic!(
+                "{context}: upstream must never be contacted, but a connection from {peer} \
+                 arrived within {NEGATIVE_WINDOW:?} of the response"
+            );
+        }
+    }
+}
+
+/// Regression guard for the observation window itself, using a **real routed
+/// gateway dispatch**: a connection dialled *after* the response has been
+/// delivered — the shape of a detached / fire-and-forget dispatch regression —
+/// must still be caught.
+///
+/// Phase 1 proves the quiet case on this fixture (a chat ingress for the
+/// systemone-only model is a true `404 MODEL_NOT_FOUND`, listener untouched).
+/// Phase 2 adds a `"*"` chat wildcard pointing at the *same* negative listener
+/// and starts a valid chat request through a **second real router** only after
+/// that 404 body has been fully consumed, so it is a simulated post-response
+/// attempt (ordered by the test body, not by a timer) and can never be confused
+/// with the 404 above.
+///
+/// Positive half of a scoped A/B: the negative ingress tests are the quiet half
+/// (no dispatch exists, the window expires); this one dispatches for real and
+/// the probe reports it.
+#[tokio::test]
+async fn negative_upstream_catches_a_post_response_real_dispatch() {
+    let upstream = NegativeUpstream::bind().await;
+
+    // ── phase 1: a true 404 on a systemone-only route, listener quiet ──
+    let state = build_state_with_pipeline(
+        &upstream.base_url(),
+        "so-key",
+        Upstream::SystemOne,
+        Pipeline::SystemOne,
+    )
+    .await;
+    let app = build_router(state, DispatchRuntime::default());
+
+    let resp = app
+        .oneshot(chat_request_for("so-model", "so-key"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let json = body_json(resp).await;
+    assert_eq!(json["error"]["code"], "MODEL_NOT_FOUND");
+
+    // ── phase 2: a real gateway dispatch to the same listener ──
+    // `so-model` keeps its systemone-only exact route; the `"*"` chat wildcard
+    // (the only chat target) is the negative listener, so this valid chat
+    // request *must* dial it. Nobody answers, so the provider dispatch stays
+    // pending on the response until the cleanup below aborts it.
+    let dispatch_app = build_router(
+        build_state_mixed("http://127.0.0.1:1", &upstream.base_url(), "so-key", &[]).await,
+        DispatchRuntime::default(),
+    );
+    let dispatch = tokio::spawn(async move {
+        let _ = dispatch_app
+            .oneshot(chat_request_for("so-model", "so-key"))
+            .await;
+    });
+
+    // Observe a complete request line while the dispatch is still live. The
+    // result is kept rather than asserted here so cleanup always runs.
+    let observation = accept_request_line(&upstream, PROBE_PROGRESS_DEADLINE).await;
+
+    // Bounded cleanup on both paths: abort the dispatch and join it under its
+    // own cap, so a hung task can never outlive the probe.
+    dispatch.abort();
+    let joined = tokio::time::timeout(PROBE_CLEANUP_DEADLINE, dispatch).await;
+
+    // Report the observation first: a cleanup problem must not mask why the
+    // probe could not see a complete request line. `_stream` stays alive through
+    // the cleanup above.
+    let (_stream, peer, line) = observation.unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        peer.ip().is_loopback(),
+        "the detected connection must come from the gateway over loopback: {peer}"
+    );
+    assert!(
+        line.starts_with("POST /chat/completions "),
+        "the negative listener must receive the gateway's chat dispatch: {line:?}"
+    );
+
+    let joined = joined
+        .unwrap_or_else(|_| panic!("the dispatch must settle within {PROBE_CLEANUP_DEADLINE:?}"));
+    assert!(
+        joined.unwrap_err().is_cancelled(),
+        "the dispatch must be cancelled, not completed"
+    );
+}
+
+/// Accept the gateway connection within `budget`, then read one complete,
+/// CRLF-terminated request line **while the dispatch is still live**.
+///
+/// TCP accept is not a send barrier: the handshake can complete before the
+/// provider has written anything, and a single `read` may return a partial line
+/// (or `Ok(0)` when the peer is torn down first). So the line is the evidence:
+/// the buffer grows until CRLF with a fixed cap, and EOF / cap overflow /
+/// timeout / I/O errors are reported distinctly instead of looking like an
+/// empty head.
+async fn accept_request_line(
+    upstream: &NegativeUpstream,
+    budget: Duration,
+) -> Result<(tokio::net::TcpStream, std::net::SocketAddr, String), String> {
+    let budget_end = tokio::time::Instant::now() + budget;
+    let left = || budget_end.saturating_duration_since(tokio::time::Instant::now());
+
+    let (mut stream, peer) = upstream
+        .stream_within(left())
+        .await
+        .ok_or_else(|| format!("no gateway connection within {budget:?}"))?;
+
+    let mut buf: Vec<u8> = Vec::with_capacity(PROBE_LINE_CAP);
+    let mut chunk = [0u8; 128];
+    loop {
+        match tokio::time::timeout(left(), stream.read(&mut chunk)).await {
+            Err(_elapsed) => {
+                return Err(format!(
+                    "timeout reading the request line within {budget:?}: {:?}",
+                    String::from_utf8_lossy(&buf)
+                ));
+            }
+            Ok(Err(e)) => return Err(format!("I/O error reading the request line: {e}")),
+            Ok(Ok(0)) => {
+                return Err(format!(
+                    "EOF before CRLF (connection closed): {:?}",
+                    String::from_utf8_lossy(&buf)
+                ));
+            }
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                // The line is complete as soon as CRLF appears, even though the
+                // same read (or the next one) also carries headers and body.
+                if let Some(crlf) = buf.windows(2).position(|w| w == b"\r\n") {
+                    buf.truncate(crlf);
+                    return Ok((stream, peer, String::from_utf8_lossy(&buf).to_string()));
+                }
+                if buf.len() > PROBE_LINE_CAP {
+                    return Err(format!(
+                        "request line exceeded the {PROBE_LINE_CAP}-byte cap without CRLF: {:?}",
+                        String::from_utf8_lossy(&buf)
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Split a captured raw request into `(request_line, body)`.
@@ -651,6 +867,10 @@ async fn models_list_advertises_systemone_ingress() {
 /// `pipeline = "systemone"` route must fail **without touching upstream**.
 #[tokio::test]
 async fn explicit_systemone_route_rejects_chat_family_ingress_without_upstream_call() {
+    // One negative-only upstream per ingress, kept alive past its response so
+    // all three can be watched at once further down.
+    let mut watched: Vec<(&str, NegativeUpstream)> = Vec::new();
+
     for (uri, body) in [
         (
             "/v1/chat/completions",
@@ -662,16 +882,12 @@ async fn explicit_systemone_route_rejects_chat_family_ingress_without_upstream_c
             r#"{"model":"so-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
         ),
     ] {
-        // The mock upstream records whether it was ever contacted; the
-        // listener below is never accepted from in the passing case, so a
-        // connection would show up as a oneshot that resolves.
-        let (base_url, req_rx) = spawn_server_capturing(|mut stream| async move {
-            respond_json(&mut stream, "{}").await;
-        })
-        .await;
+        // Negative-only upstream: nothing accepts, so a connection attempt
+        // shows up in this listener's accept queue, watched after the response.
+        let upstream = NegativeUpstream::bind().await;
 
         let state = build_state_with_pipeline(
-            &base_url,
+            &upstream.base_url(),
             "so-key",
             Upstream::SystemOne,
             Pipeline::SystemOne,
@@ -712,13 +928,21 @@ async fn explicit_systemone_route_rejects_chat_family_ingress_without_upstream_c
             code == "MODEL_NOT_FOUND" || anthropic_type == "not_found_error",
             "{uri}: unexpected error envelope {json}"
         );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(300), req_rx)
-                .await
-                .is_err(),
-            "{uri}: upstream must never be contacted for a systemone-only route"
-        );
+        // The response body is fully consumed above; the upstream stays alive
+        // for the shared window below.
+        watched.push((uri, upstream));
     }
+
+    // One shared 300 ms window: `join_all` polls every watcher concurrently, so
+    // the three windows overlap instead of stacking (the old code paid
+    // 3 × 300 ms serially). Each watcher starts after *all* three response
+    // bodies were consumed, so no case gets less than the window it had before,
+    // and a detached attempt spawned around response time still has its full
+    // window.
+    join_all(watched.into_iter().map(|(uri, upstream)| async move {
+        upstream.assert_not_contacted(uri).await;
+    }))
+    .await;
 }
 
 /// A real request on `/v1/systemone` against an explicit
@@ -930,10 +1154,11 @@ async fn chat_ingress_uses_the_wildcard_when_the_exact_route_is_systemone() {
         }
     })
     .await;
-    let (so_url, so_rx) = spawn_server_capturing(|mut stream| async move {
-        respond_json(&mut stream, "{}").await;
-    })
-    .await;
+
+    // Negative-only upstream for the systemone route: never accepted, so a
+    // connection would stay queued in the accept queue.
+    let so_upstream = NegativeUpstream::bind().await;
+    let so_url = so_upstream.base_url();
 
     let state = build_state_mixed(&so_url, &chat_url, "so-key", &[]).await;
     let app = build_router(state, DispatchRuntime::default());
@@ -962,12 +1187,9 @@ async fn chat_ingress_uses_the_wildcard_when_the_exact_route_is_systemone() {
         sent["model"], "chat-real",
         "the wildcard target's real_model must be used"
     );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(300), so_rx)
-            .await
-            .is_err(),
-        "the systemone upstream must not be contacted for a chat request"
-    );
+    so_upstream
+        .assert_not_contacted("chat ingress must not reach the systemone upstream")
+        .await;
 }
 
 /// `/v1/systemone` still wins the exact systemone route even when the chat
@@ -982,10 +1204,11 @@ async fn systemone_ingress_wins_the_exact_route_with_a_wildcard_present() {
         }
     })
     .await;
-    let (chat_url, chat_rx) = spawn_server_capturing(|mut stream| async move {
-        respond_json(&mut stream, "{}").await;
-    })
-    .await;
+
+    // Negative-only upstream for the chat wildcard: never accepted, so a
+    // connection would stay queued in the accept queue.
+    let chat_upstream = NegativeUpstream::bind().await;
+    let chat_url = chat_upstream.base_url();
 
     let state = build_state_mixed(&so_url, &chat_url, "so-key", &[]).await;
     let app = build_router(state, DispatchRuntime::default());
@@ -1008,12 +1231,9 @@ async fn systemone_ingress_wins_the_exact_route_with_a_wildcard_present() {
         json,
         serde_json::from_str::<serde_json::Value>(UPSTREAM_BODY).unwrap()
     );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(300), chat_rx)
-            .await
-            .is_err(),
-        "the chat upstream must not be contacted for /v1/systemone"
-    );
+    chat_upstream
+        .assert_not_contacted("/v1/systemone must not reach the chat upstream")
+        .await;
 }
 
 /// `/v1/models` must not claim the model is systemone-only when a chat
