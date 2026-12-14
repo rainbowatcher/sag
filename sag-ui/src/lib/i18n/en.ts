@@ -104,6 +104,7 @@ export const en = {
   "providers.editForm.description": "Edit provider configuration",
   "providers.form.nameLabel": "Name *",
   "providers.form.namePlaceholder": "my-openai",
+  "providers.form.timeoutPositiveInteger": "Timeout must be a positive whole number of seconds",
   "providers.form.timeoutLabel": "Timeout (secs)",
   "providers.form.keyStrategy": "Key Strategy",
   "providers.form.fillFirst": "Fill First",
@@ -179,12 +180,12 @@ export const en = {
   "providers.apis.validate.modelOverrideNotObject":
     'Model override "{key}": value must be a JSON object',
   "providers.apis.validate.modelOverrideInvalidJson": 'Model override "{key}": invalid JSON value',
-  "providers.apis.validate.timeoutNonNegative":
-    'API section "{kind}": timeout must be a non-negative number',
-  "providers.apis.validate.chunkTimeoutNonNegative":
-    'API section "{kind}": chunk timeout must be a non-negative number',
-  "providers.apis.validate.ttfbTimeoutNonNegative":
-    'API section "{kind}": TTFB timeout must be a non-negative number',
+  "providers.apis.validate.timeoutPositiveInteger":
+    'API section "{kind}": timeout must be a positive whole number of seconds',
+  "providers.apis.validate.chunkTimeoutPositiveInteger":
+    'API section "{kind}": chunk timeout must be a positive whole number of seconds',
+  "providers.apis.validate.ttfbTimeoutPositiveInteger":
+    'API section "{kind}": TTFB timeout must be a positive whole number of seconds',
   "providers.apis.validate.fallbackRequired":
     "Fallback protocol is required when multiple protocol sections are declared",
 

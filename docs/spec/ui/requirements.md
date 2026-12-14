@@ -1,6 +1,6 @@
 ---
 created: 2026-06-26
-updated: 2026-11-09
+updated: 2026-12-14
 ---
 
 # UI 管理面板
@@ -67,7 +67,16 @@ SAG UI（`sag-ui/`）是一个单页应用，通过 HTTP 调用 SAG 管理 API�
 
 - 列表页以 TanStack Table 展示：Name、Base URL、Models Endpoint、Type、Keys 数量、Actions（编辑/删除）；启用状态由 Actions 列的 Switch 直接切换，不单独占用 Status 列
 - 筛选：按 model 名称（Combobox 模糊搜索）、provider type（OpenAI / Anthropic）、排序（Name A-Z / 默认）
-- 添加：`ProviderAddForm` 组件，根据 provider_type 动态展示不同表单字段
+- 添加：`ProviderAddForm` 组件，字段由 `apis` 目录（`ApisEditor` 声明的 section）驱动，不再随 provider_type 变形；基础 / APIs / 模型 / 高级四个 tab 的校验与当前停留的 tab 无关——名称、API key、`apis` 目录（至少一个 section、每个 section 的 Base URL、模型覆盖 JSON、三个超时）、高级 tab 的 `body_overrides` JSON 在**任何 tab** 上提交都被同样检查，任一失败都不发请求
+- 新建表单的校验失败必须把用户带到出错处：名称 → 基础 tab 并聚焦名称输入（`aria-invalid` + 字段错误文本可见）；key → 基础 tab 并聚焦第一个 key 输入；`apis` → APIs tab 并聚焦该错误对应的控件（错误在 section 的高级块里时该块自动展开）；`body_overrides` → 高级 tab 并聚焦该行；都定位不到时聚焦顶部错误横幅（`role=alert` 且可聚焦）
+- tab 切换不丢失草稿：四个面板常驻，`ApisEditor` 的原始输入（包括尚未能解析的 `model_overrides` JSON 文本）跨 tab 保留，校验永远针对原始草稿，不对已被丢弃非法值的 catalog 复检
+- 超时字段按后端契约校验，与控件是否挂载无关：字段本身可选（留空 = 不发送，沿用 provider 默认），一旦填写就必须是能放进 `u64` 的**正整数**（`> 0`，且不超过 `Number.MAX_SAFE_INTEGER`，否则 JSON 编码会取整）。判据看「这段原文最终会变成哪个数字」，因此 `1e3`（= `1000`）这类指数写法与 ` 30 ` 合法，而半截 / 畸形原文（`1e`、`1.5`、`-1`、`0`、`30s`）一律非法；基础 tab 的 `timeout_secs` 与每个 API section 的 `timeout_secs` / `chunk_timeout_secs` / `ttfb_timeout_secs` 共用同一判据。**新建表单**的这些输入是文本输入（`type=text` + `inputmode=numeric`），原始文本（含 `1e` 这种半截写法）在切 tab / 折叠高级块后原样保留；非法值不发请求，并切到该字段所在 tab、展开需要展开的高级块、聚焦该输入框。**编辑表单**的 section 超时仍是 `type=number`、编辑流程与整目录回写行为不变
+- 新建表单不使用浏览器原生约束校验来挡住提交：表单内不再有 `type=number` 控件，所有阻塞（名称、key、`apis` 目录、三个超时、`body_overrides` JSON）都由同一套客户端校验给出可见错误并定位到控件——不存在「浏览器静默拦截、界面毫无反应」的路径
+- 新建表单内可达的非提交动作按钮（删除 key 行、删除 KV 行、删除模型、测试模型、从模型快捷建路由）只执行自身动作：不触发 provider 表单提交、不产生 `POST /api/providers`、不关闭新建弹框（「创建路由」只在新建弹框之上再开一个确认弹框）
+- 保存失败分两类：普通失败（4xx / 5xx / 网络错误，连接仍有效）保留弹框、错误横幅与全部草稿并恢复控件；401 沿用既有安全边界——`handle401()` 清空连接并跳转 `/connect?reason=expired`，新建弹框随页面卸载而丢弃临时草稿与已填 key（不持久化 draft / 凭据，也不跨 reauth 恢复）
+- key 行的删除只做删除，不提交表单（`ApiKeyEditor` 被新建与编辑两个表单共用，行为对两者一致）
+- 保存中锁定弹框：提交与取消按钮禁用、关闭图标隐藏，桌面 Escape / 遮罩点击与移动端下拉 / 遮罩 / Escape 一律不关闭；连点或回车重复提交只产生一次请求。普通失败（连接仍有效）时弹框、错误横幅与全部草稿保留、控件恢复可用；显式取消与成功关闭照常生效；401 见上一条的安全边界
+- 320px / 375px 下基础 tab 不得横向滚动或裁切控件（同一行标签与输入框单列堆叠），桌面仍为两列；断点不变（本表单的 Dialog/Drawer 切换仍为 640px）
 - 编辑：`ProviderEditForm`，视口 ≥768px（`md`）为 Dialog、<768px 为底部抽屉（drawer），由 `useResponsiveModal` 统一提供
 - 架构编辑（`ApisEditor`）支持 `systemone` API 类型：`ApiKind` 在 chat IR 三协议与 `image` 之外新增 `systemone`，同一目录区域可声明该节点，Providers 列表的 `apis` 过滤下拉、模型 tab 与路由 Target 短标签同步识别；`systemone` 与 `image` 同为非 chat-IR 协议，不得作为路由 `fallback` 候选，也不可发起协议探针 / 模型测试（探针面板保持 chat IR 三协议）。架构编辑保存时按基底合并回写：配置中已存在、但当前 UI 未提供编辑入口的 `apis` key 必须原样透传，不得因保存而丢弃
 - 开关：Switch 组件直接切换 provider 启用/禁用，即时生效
@@ -303,6 +312,7 @@ UI 本身无独立配置文件。构建时通过 Vite 环境变量注入 API bas
 
 ## 变更记录
 
+- [0017 新建供应商弹框：全 tab 校验、错误定位与保存中的关闭守卫](changes/0017-provider-add-form-validation-and-dismissal.md)
 - [0016 Route 表单支持 `systemone` pipeline](changes/0016-route-systemone-pipeline.md)
 - [0015 systemone API 类型的前端支持](changes/0015-systemone-api-kind.md)
 - [0014 设置页隐私过滤配置](changes/0014-privacy-settings.md)

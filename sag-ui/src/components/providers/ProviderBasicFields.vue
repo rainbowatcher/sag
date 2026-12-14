@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Info } from "@lucide/vue"
-import { computed } from "vue"
+import { computed, ref } from "vue"
 import ApiKeyEditor from "@/components/ApiKeyEditor.vue"
 import { FieldLabel } from "@/components/ui/field"
 import {
@@ -40,11 +40,24 @@ const proxyModeLabels = computed<Record<ProxyMode, string>>(() => ({
   enabled: t("common.enabled"),
   disabled: t("common.disabled"),
 }))
+
+const keyEditor = ref<{ focusFirstKey: () => boolean } | null>(null)
+
+/** Focus the first API-key input (the keys are rendered by `ApiKeyEditor`). */
+function focusFirstApiKey() {
+  return keyEditor.value?.focusFirstKey() ?? false
+}
+
+defineExpose({ focusFirstApiKey })
 </script>
 
 <template>
   <div class="col-span-2">
-    <ApiKeyEditor :api-keys="apiKeys" @update:api-keys="emit('update:apiKeys', $event)" />
+    <ApiKeyEditor
+      ref="keyEditor"
+      :api-keys="apiKeys"
+      @update:api-keys="emit('update:apiKeys', $event)"
+    />
   </div>
 
   <div class="flex items-center justify-between gap-4">

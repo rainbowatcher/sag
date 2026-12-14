@@ -95,7 +95,15 @@ function updateValue(idx: number, value: string) {
         :disabled="disabled"
         @input="updateValue(idx, ($event.target as HTMLInputElement).value)"
       />
-      <Button variant="ghost" size="icon-sm" :disabled="disabled" @click="removeKvPair(idx)">
+      <!-- `type="button"`: a bare `<Button>` renders `type=submit`, so removing a
+           row inside a `<form>` submitted the surrounding provider/route form. -->
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        :disabled="disabled"
+        @click="removeKvPair(idx)"
+      >
         <X class="h-3.5 w-3.5" />
       </Button>
     </div>

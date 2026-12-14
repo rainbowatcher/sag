@@ -99,6 +99,7 @@ export const zh: Record<keyof typeof en, string> = {
   "providers.editForm.description": "编辑供应商配置",
   "providers.form.nameLabel": "名称 *",
   "providers.form.namePlaceholder": "my-openai",
+  "providers.form.timeoutPositiveInteger": "超时时间必须是正整数（秒）",
   "providers.form.timeoutLabel": "超时时间（秒）",
   "providers.form.keyStrategy": "Key 策略",
   "providers.form.fillFirst": "优先填充",
@@ -168,11 +169,12 @@ export const zh: Record<keyof typeof en, string> = {
   "providers.apis.validate.baseUrlRequired": 'API section "{kind}"：base_url 不能为空',
   "providers.apis.validate.modelOverrideNotObject": 'Model override "{key}"：值必须是 JSON 对象',
   "providers.apis.validate.modelOverrideInvalidJson": 'Model override "{key}"：JSON 值无效',
-  "providers.apis.validate.timeoutNonNegative": 'API section "{kind}"：timeout 必须是非负数',
-  "providers.apis.validate.chunkTimeoutNonNegative":
-    'API section "{kind}"：chunk timeout 必须是非负数',
-  "providers.apis.validate.ttfbTimeoutNonNegative":
-    'API section "{kind}"：TTFB timeout 必须是非负数',
+  "providers.apis.validate.timeoutPositiveInteger":
+    'API section "{kind}"：timeout 必须是正整数（秒）',
+  "providers.apis.validate.chunkTimeoutPositiveInteger":
+    'API section "{kind}"：chunk timeout 必须是正整数（秒）',
+  "providers.apis.validate.ttfbTimeoutPositiveInteger":
+    'API section "{kind}"：TTFB timeout 必须是正整数（秒）',
   "providers.apis.validate.fallbackRequired": "声明多个协议 section 时必须指定回退协议",
 
   // ── Providers: protocol probe ────────────────────────────────

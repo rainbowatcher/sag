@@ -19,6 +19,17 @@ export interface UseProviderProbeOptions {
 }
 
 /**
+ * Imperative surface `ApisEditor` exposes to the forms: `validate` returns the
+ * first blocking message (or `null`), `focusFirstInvalid` reveals and focuses
+ * the control that message refers to (opening the section's advanced block when
+ * the offending input lives there).
+ */
+export interface ApisEditorHandle {
+  validate: () => string | null
+  focusFirstInvalid: () => Promise<boolean>
+}
+
+/**
  * Shared protocol-probe state and actions for the provider add/edit forms.
  *
  * Owns the `apis` catalog, the probe section selection, and the model
@@ -39,7 +50,7 @@ export function useProviderProbe(options: UseProviderProbeOptions) {
   // `apis` map (whole-directory replace on the backend).
   const apis = ref<Partial<Record<ApiKind, ApiConfig>>>({ ...options.initialApis })
   const fallback = ref<ApiKind | null>(options.initialFallback ?? null)
-  const apisEditor = ref<{ validate: () => string | null } | null>(null)
+  const apisEditor = ref<ApisEditorHandle | null>(null)
 
   /**
    * Default section for model listing / model tests: the `fallback` protocol

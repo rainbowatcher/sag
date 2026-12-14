@@ -1,6 +1,6 @@
 ---
 created: 2026-06-26
-updated: 2026-11-09
+updated: 2026-12-14
 ---
 
 # UI 管理面板 — 规格
@@ -44,7 +44,11 @@ updated: 2026-11-09
 
 - [sag-ui/src/components/AppLayout.vue](../../../sag-ui/src/components/AppLayout.vue) — 侧边栏 + 主内容区布局，响应式断点控制内容宽度和侧边栏宽度
 - [sag-ui/src/components/providers/ProviderList.vue](../../../sag-ui/src/components/providers/ProviderList.vue) — Provider 列表（TanStack Table）
-- [sag-ui/src/components/providers/ProviderAddForm.vue](../../../sag-ui/src/components/providers/ProviderAddForm.vue) — Provider 添加表单
+- [sag-ui/src/components/providers/ProviderAddForm.vue](../../../sag-ui/src/components/providers/ProviderAddForm.vue) — Provider 添加表单；四个 tab 常驻，校验与显隐解耦，错误按 tab 定位（见「新建供应商表单：校验、错误定位与保存锁定」）
+- [sag-ui/src/components/ApiKeyEditor.vue](../../../sag-ui/src/components/ApiKeyEditor.vue) — provider API key 行编辑器（新建 / 编辑共用）：删除按钮显式 `type="button"`，并 `defineExpose({ focusFirstKey })` 供表单定位第一个 key 输入
+- [sag-ui/src/components/KvEditor.vue](../../../sag-ui/src/components/KvEditor.vue) — 通用 KV 行编辑器（headers / body_overrides / role_mappings / model_overrides 共用）：行删除按钮显式 `type="button"`，避免在表单内触发隐式提交
+- [sag-ui/src/components/ModelManager.vue](../../../sag-ui/src/components/ModelManager.vue) — 模型启停列表 + 上游模型刷新 + 「创建路由」快捷弹框：模型测试 / 创建路由 / 删除模型三颗行内按钮同样显式 `type="button"`
+- [sag-ui/src/lib/provider-timeout.ts](../../../sag-ui/src/lib/provider-timeout.ts) — `*_timeout_secs` 的唯一判据：`parseTimeoutSecs` / `isValidTimeoutSecs` / `timeoutSecsValue`（可选；填写则必须是能放进 `u64` 的正整数，上界 `Number.MAX_SAFE_INTEGER`）
 - [sag-ui/src/components/providers/ProviderEditForm.vue](../../../sag-ui/src/components/providers/ProviderEditForm.vue) — Provider 编辑表单（Dialog/Drawer 双轨，由 useResponsiveModal 驱动）
 - [sag-ui/src/components/providers/ApisEditor.vue](../../../sag-ui/src/components/providers/ApisEditor.vue) — Provider 架构（`providers[].apis`）目录编辑器：渲染顺序由 `API_KIND_ORDER` 决定（chat IR 三协议在前，`systemone` 排在 `image` 之前），逐类 API 一行；回写经 `src/lib/apis-catalog.ts` 的 `draftsToCatalog(drafts, base, order)` 做保真合并——`order` 内的 key 由草稿决定（草稿没有则删除），基底只透传**不在** order 里的 key，因此配置里存在的未知 `apis` 节点不会被保存动作静默丢弃；fallback 校正在组件内联完成（守卫 `PROTOCOL_KINDS.has(kind)`，协议数 ≤1 时清空 fallback）；`systemone` 行内提示不支持协议探针 / 模型测试
 - [sag-ui/src/components/routes/RouteActivityBar.vue](../../../sag-ui/src/components/routes/RouteActivityBar.vue) — 表格上方的实时活动徽章行：`◉ 处理中 N` + 标题内联 Info Tooltip、逐 route 徽章（脉冲绿点 + 等宽 `model_name` 截断 + `×count`）、`stale` 置灰 + 「连接断开，重连中…」、全零时「空闲」占位、无快照时整行不渲染
@@ -308,6 +312,23 @@ flowchart TD
 - ✅ 前端仍只拦「输入框里根本打不出合法值」的形态（非整数、负容量）与上述三条组合，其余不插手
 - ❌ 其余组合（容量为 `0` 等）仍然要提交后才知道非法，错误消息为后端原文（英文、带配置路径），比这几条的前端文案生硬；由 session-sticky 的说明行（hint）部分补偿上下文
 
+### 新建供应商表单：校验、错误定位与保存锁定
+
+表单原先用 `default-value` 驱动一个非受控 Tabs，面板随 tab 卸载，校验逻辑（`apisEditor.value?.validate()`）因此与「用户此刻看哪个 tab」耦合成同一个开关：切走即跳过校验、也丢掉 `ApisEditor` 的原始草稿。0017 把三件事拆开：**校验范围**（永远完整的客户端校验）、**面板生命周期**（常驻）、**错误落点**（切 tab + 聚焦）。
+
+**Trade-off**：
+- ✅ 校验不再依赖 DOM 当前状态：`ApisEditor` 常驻，`validate()` / `focusFirstInvalid()` 在任何 tab 上都能拿到；`unmount-on-hide=false` 之上再叠 `force-mount` + `data-[state=inactive]:hidden`，显隐退化成类切换，`revealTab()` 只需一次 `nextTick` 就能聚焦（只用 `unmount-on-hide` 时 reka `Presence` 的 MOUNT 要等一次 `nextTick` 才 dispatch，聚焦会打在仍 `display:none` 的面板上而静默失效）
+- ✅ 草稿的**原始字符串**是唯一真相：`model_overrides` 的非法 JSON 在 `draftsToCatalog` 里被丢弃，回切 tab 若从 `apis` catalog 重建就会静默删掉用户输入；面板常驻后校验针对草稿，`apis` 只作为提交载荷
+- ✅ 错误有落点：`onSubmitInvalid` 覆盖 TanStack 侧的名称校验（它失败时 `onSubmit` 根本不跑），其余错误在 `onSubmit` 内 `await revealAndFocus(tab, focus)`，定位不到时聚焦 `role=alert` 横幅，避免「界面毫无反应」
+- ✅ 校验与「控件是否挂载」解耦：`firstSectionProblem()` 是 `validate()` 与 `focusFirstInvalid()` 的**同一个**迭代，section 的 `timeout_secs` / `chunk_timeout_secs` / `ttfb_timeout_secs` 与基础 tab 的 `timeout_secs` 都经 `lib/provider-timeout.ts` 判定，因此折叠的高级块里留下的 `1.5`、以及原生 `min` 拦不住的负数都不会被提交
+- ✅ 新建表单的超时字段改文本输入（`type=text` + `inputmode=numeric`），不再依赖原生约束校验：`type=number` 对半截输入（`1e`）只暴露空 `.value`，折叠高级块卸载控件后草稿就变成「未填」，而原生 `invalid` 在隐藏面板里还无法聚焦（只剩一条 `not focusable` 控制台错误）。文本输入保真 + 纯函数判据后，表单内没有任何 `type=number`，`@invalid.capture` 这类揭示逻辑随之删除（死代码）
+- ✅ 编辑表单不动：`ApisEditor` 的 `rawTimeoutInputs` 默认关闭，Edit 的 section 超时仍是 `type=number`，`apis-catalog.ts` 的超时投影也保持原样（`Number(trimmed)`，故 `1e3` → `1000` 仍随整目录回写落进 `PUT`）；非法值的拦截只加在**新建**表单的提交前，不会让一次编辑保存静默清掉已有覆盖值
+- ✅ 保存是弹框的独占期：`adding` 同时关掉 Cancel / 提交 / 关闭图标、桌面 `escape-key-down` / `pointer-down-outside` / `interact-outside` 与移动端 `dismissible`，并在 `onOpenChange` 兜底；延迟失败落地时表单仍在，错误与草稿都可见
+- ❌ 四个面板全部提前挂载：对话框一打开就构造 `ApisEditor` / `ModelManager` / 探针面板（`useProviderProbe` 的 `onMounted` 清空上游模型列表在打开时即执行），比按需挂载多一点初始工作
+- ❌ 常驻面板意味着隐藏 tab 里的原生约束控件（`type=number` 超时）仍参与提交校验，表单因此必须处理隐藏控件不可聚焦的浏览器行为，不能只靠 `submit` 事件
+- ❌ 只认一次校验中的第一个非法控件（`invalid` 会在一次校验里逐控件触发，未加闸时会按最后一个非法控件切 tab，与 `reportValidity()` 的目标错位）
+- ❌ 超时字段的判据从「非负有限数」收紧为后端的「正整数且能放进 `u64`」：与原生 `step` 校验同源，但必须自己实现（原生校验只覆盖已挂载的输入框，折叠的高级块里没有控件可校验），且文案要按字段分开
+
 ### 隐私设置：显式保存 + 已确认/草稿双份 vs 即时写
 
 `PrivacyForm` 把「最近一次服务器确认的配置」与「局部草稿」分开放：开关、模式、词表、正则、盐值输入都只改草稿，只有「保存更改」会 `PUT /api/config`。
@@ -529,6 +550,19 @@ shadcn-vue 的 `<Table>` 组件渲染结构为 `<div class="overflow-auto">` 包
 - **正则表达式不 trim**：`validatePrivacyDraft` 只用 `kind.trim()` / `pattern.trim()` 判空，`buildPrivacyPayload` 写 `row.kind` / `row.pattern` 原串；行身份只用 `id`（`saved-<i>` / `new-<n>`），不得用 `kind` 作 key
 - **空盐值不下发**：`buildPrivacyPayload` 只在 `draft.newSalt !== ""` 时写 `payload.salt`；响应侧只有 `salt_configured`，不得出现 `salt:` 字段或盐值明文
 - **保存中全局锁定**：`saving` 期间所有编辑控件与撤销 `disabled`，双击不得产生第二次 `PUT`；失败路径不得清空草稿或 `newSalt`
+- **超时判据单源**：`*_timeout_secs` 只能经 `sag-ui/src/lib/provider-timeout.ts` 判定（`parseTimeoutSecs` / `isValidTimeoutSecs` / `timeoutSecsValue`），组件不得自写数值判定。判据必须与 `apis-catalog.ts` 的既有投影（`draftToConfig` 的 `Number(trimmed)`）同源：**校验放过的原文，其投影必须就是那个值**（`1e3` 合法且 = `1000`），否则会出现「表单拦住、编辑表单却把它投成 `1000`」的两套口径。grep：`sag-ui/src/components/providers/ApisEditor.vue` 与 `ProviderAddForm.vue` 不含 `Number.isFinite` / `>= 0` 式判定
+- **超时 target 与 message 同源**：`ApisEditor` 的 `validate()` 返回 `firstSectionProblem()?.message`、`focusFirstInvalid()` 用同一个 problem 的 `id`（`base-url-` / `timeout-` / `chunk-timeout-` / `ttfb-timeout-` / `fallback-radio-`），`advanced` 标记决定是否先展开高级块。grep：`firstSectionProblem` 被两处调用，不存在第二份逐字段判定
+- **表单内非提交按钮必须显式 `type="button"`**：`KvEditor` 的行删除、`ModelManager` 的测试模型 / 创建路由 / 删除模型、`ApiKeyEditor` 的删除 key 都渲染 `<Button>`（默认 `type=submit`），少写就会在新建 provider 表单里触发整表单提交。grep：`grep -n 'type="button"' sag-ui/src/components/KvEditor.vue sag-ui/src/components/ModelManager.vue` 覆盖上述按钮
+- **保存失败保留的边界是「连接仍有效」**：`ProviderAddForm` 只在 `adding` 期间锁定弹框，失败后保留草稿与横幅；401 不走这条路径——`stores/providers.ts` 的 `addProvider`/`updateProvider` 调 `useConnectionStore().handle401()`，清连接并跳 `/connect?reason=expired`，表单随页面卸载而丢弃临时草稿与 key。不得为此把 draft / api_keys 持久化到 localStorage 或跨 reauth 恢复
+- **新建表单的 tab 面板必须常驻**：`ProviderAddForm` 的 `<Tabs>` 必须同时带 `:unmount-on-hide="false"`、每个 `TabsContent` 的 `force-mount` 与 `data-[state=inactive]:hidden`。grep：`grep -n "unmount-on-hide" sag-ui/src/components/providers/ProviderAddForm.vue` 命中，且四个 `TabsContent` 都带 `force-mount`——去掉 `force-mount` 后 `Presence` 的 MOUNT 晚一次 `nextTick` dispatch，`revealTab()` 之后聚焦会打在 `display:none` 面板上而静默失去焦点
+- **`apis` 校验只认 `ApisEditor` 实例**：`onSubmit` 必须显式处理 `apisEditor.value === null`（拦截并提示，不得 `?.` 后继续提交）。grep：`ProviderAddForm.vue` 中出现 `if (!editor)` 分支，不存在 `apisEditor.value?.validate()` 的可选调用跳过
+- **校验失败必须落到某个 tab 上**：所有客户端校验分支都要 `await revealAndFocus(<tab>, …)`；`validate()` 用到的每个字段在 `focusFirstInvalid()` 里必须有对应的定位分支（`base-url-<uid>` / `timeout-<uid>` / `chunk-timeout-<uid>` / `ttfb-timeout-<uid>` / `fallback-radio-<uid>` / `api-kind-select`），且 `focusFirstInvalid()` 与 `validate()` 的检查顺序一致
+- **每个 tab 面板带 `data-tab-panel`**：`onNativeInvalid` 靠 `target.closest("[data-tab-panel]")` 决定揭示哪个 tab；新增 tab 面板时必须带上该属性，否则隐藏面板里的原生校验错误无法被揭示
+- **新建表单内不得出现 `type=number` 超时控件**：Add 的四个超时输入必须是 `type=text` + `inputmode=numeric`（`ApisEditor` 由 `raw-timeout-inputs` 开关，Basic 直接写死），原始文本原样留在草稿里（`1e` 也算原文），并由上文判据在提交前拦下。grep：`grep -n 'type="number"' sag-ui/src/components/providers/ProviderAddForm.vue` 无命中；`ProviderEditForm.vue` 仍为 `type=number`（编辑流程不变）
+- **保存中封锁全部关闭路径**：`adding` 为真时 `Modal.Root` 传 `dismissible=false`（移动端）、`Modal.Content` 传 `show-close-button=false` 且 `escape-key-down` / `pointer-down-outside` / `interact-outside` 一律 `preventDefault`，`onOpenChange(false)` 在 `adding` 时直接返回。grep：`if (!v && adding.value) return`
+- **一次提交最多一个 POST**：`handleSubmit` 开头必须有 `if (adding.value) return`，与按钮 `disabled` 正交（按钮禁用是渲染后的效果，同一 tick 内的重复 `requestSubmit()` 仍会进事件处理器）
+- **key 删除不得提交表单**：`ApiKeyEditor` 的删除按钮必须显式 `type="button"`（共享组件，新建与编辑两个表单都依赖）。grep：`grep -n 'type="button"' sag-ui/src/components/ApiKeyEditor.vue`
+- **基础 tab 网格按 `sm` 单列/双列**：`grid grid-cols-1 gap-4 sm:grid-cols-2`。`grid-cols-2` 在 375px 抽屉里会把「超时时间（秒）」行挤成 396px 滚动宽度；断点必须与 `isDesktop`（`min-width: 640px`）一致，不得改成 768px
 - **隐私入口只经设置 tab 表**：`privacy` 在 `SETTINGS_TABS` 中紧跟 `auth`，`SettingsPage` 与 `SidebarNav` 均读同一常量；不得硬编码「隐私」导航项或新增顶级路由
 
 ## 测试策略
@@ -574,8 +608,11 @@ SAG UI 的自动化测试只有单元层（node test runner，`pnpm -C sag-ui te
 15. **实时在途徽章**：打开路由页 → 首帧到达前徽章行不渲染，到达后显示 `◉ 处理中 N`（无流量时为「空闲 — 无正在处理的请求」）；发一个流式请求 → 对应 route 徽章出现（绿点脉冲、`×1`），结束后徽章消失并回到空闲；断开 gateway（或断网）→ 徽章置灰 + 「连接断开，重连中…」且计数**不归零**，恢复后自动回实时态；把 API key 改错后重连 → 跳转 `/connect` 而不是无限「重连中」
 16. **隐私设置**：Settings → 隐私（`?tab=privacy`，侧边栏同步出现且无新增顶级导航）→ 初次加载后两张摘要卡一致、无未保存提示 → 关总开关、切 `warn`、关一个检测器 → 摘要卡即时变「有未保存的更改」但 Network 无请求 → 保存 → 仅一次 `PUT /api/config`，body 含完整 `privacy` 对象、不含 `salt` / `salt_configured` → 成功后表单以响应快照重建、草稿回到同步；改一项后撤销 → 回到确认配置；保存中按钮为「保存中…」且全部控件与撤销不可点 → 让保存返回 400 → toast 为「保存未确认：<后端原文>」，草稿与新盐值保留；让 `GET /api/config` 失败或返回无 `privacy` 的旧快照 → 只出错误 / 不可用提示与重试，**不**渲染一份关闭状态的表单
 
+17. **新建供应商表单的校验与保存锁定**（需本地 Vite + 假网关，见变更文件）：超时字段：基础 tab 填 `-1`（原生校验不拦）→ 切到基础 tab、聚焦 `#timeout_secs`、横幅「超时时间必须是正整数（秒）」、无请求；section 的 `timeout_secs` 填 `1e`（半截输入，`type=text` 保真）后**折叠**高级块 → 切到 APIs、自动展开该块、聚焦 `#timeout-<uid>`、零请求且原值 `1e` 保留；填写合法指数 `1e3` 则一次 `POST` 里是 `1000`；编辑表单填 `1e3` 后切走 APIs 再保存 → `PUT` 里仍是 `1000`；非提交动作：在有效草稿上分别点模型测试 / 创建路由 / 删除模型 / 删除 KV 行 → 各自只做自己的事（`POST /api/model/test`、叠一层「创建路由」弹框、行消失）且 `POST /api/providers` 计数为 0、新建弹框与草稿保持；普通失败（400）保留草稿，401 走既有 `handle401()` 跳 `/connect?reason=expired` 并丢弃草稿。填名称 + key 但不打开 APIs 就提交 → 无请求、切到 APIs、横幅提示且焦点在 `#api-kind-select`；section 的 Base URL 留空、停在模型 tab 提交 → 无请求、切到 APIs、焦点该 Base URL；非法 `model_overrides` JSON 在模型 tab 提交 → 切到 APIs、高级块自动展开、原始文本逐字保留；名称为空在模型 tab 提交 → 切到基础 tab、聚焦并标注 `#name`；key 行删除 → 不发请求；慢速保存期间 Escape / 遮罩点击（桌面与 375px 抽屉）→ 弹框与草稿保持、Cancel 与提交禁用、关闭图标消失；失败返回后横幅 + 草稿在、控件恢复；连发多次 `requestSubmit()` → 仅一个 POST；`type=number` 填 `1.5` 后停在别的 tab 提交 → 切到该控件所在 tab 并在第一个非法控件上播报原生消息；375px / 320px 基础 tab 面板 `scrollWidth == clientWidth`
+
 ## 变更记录
 
+- [0017 新建供应商弹框：全 tab 校验、错误定位与保存中的关闭守卫](changes/0017-provider-add-form-validation-and-dismissal.md)
 - [0016 Route 表单支持 `systemone` pipeline](changes/0016-route-systemone-pipeline.md)
 - [0015 systemone API 类型的前端支持](changes/0015-systemone-api-kind.md)
 - [0014 设置页隐私过滤配置](changes/0014-privacy-settings.md)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, Info, Plus, X } from "@lucide/vue"
-import { computed, ref } from "vue"
+import { computed, nextTick, ref } from "vue"
 import KvEditor from "@/components/KvEditor.vue"
 import ProtocolProbePanel from "@/components/providers/ProtocolProbePanel.vue"
 import { Badge } from "@/components/ui/badge"
@@ -25,6 +25,7 @@ import {
   type ApiDraftKvPair as KvPair,
 } from "@/lib/apis-catalog"
 import { t } from "@/lib/i18n"
+import { isValidTimeoutSecs } from "@/lib/provider-timeout"
 import type { ApiConfig, ApiKind, ProtocolApiKind, ProxyMode } from "@/types/api"
 
 const props = defineProps<{
@@ -33,6 +34,15 @@ const props = defineProps<{
   apiKeys?: string[]
   proxyMode?: ProxyMode
   providerHeaders?: Record<string, string>
+  /**
+   * Render the three timeout drafts as `type=text` (+ `inputmode=numeric`).
+   * A `type=number` input exposes `""` for in-progress malformed text (`1e`),
+   * so collapsing the advanced block would silently turn that draft into
+   * "unset" and let it be submitted as omitted. The add form opts in to keep
+   * the raw text lossless; the edit form keeps `type=number` (workflow
+   * unchanged).
+   */
+  rawTimeoutInputs?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -90,16 +100,12 @@ function draftFrom(kind: ApiKind, cfg?: ApiConfig): ApiDraft {
   return draft
 }
 
+const timeoutInputType = computed(() => (props.rawTimeoutInputs ? "text" : "number"))
+const timeoutInputMode = computed(() => (props.rawTimeoutInputs ? "numeric" : undefined))
+
 const sections = ref<ApiDraft[]>(catalogToDrafts(props.modelValue, API_KIND_ORDER))
 const fallbackValue = ref<ApiKind | null>(props.fallback ?? null)
 const probeOpen = ref(false)
-
-function parseOptionalNumber(raw: string): number | undefined {
-  const trimmed = raw.trim()
-  if (!trimmed) return undefined
-  const n = Number(trimmed)
-  return Number.isFinite(n) && n >= 0 ? n : undefined
-}
 
 function sectionJsonError(d: ApiDraft): string | null {
   for (const { key, value } of d.model_overrides) {
@@ -228,43 +234,138 @@ function numericValue(raw: string): string | undefined {
   return raw.trim() ? raw : undefined
 }
 
-function validate(): string | null {
-  if (sections.value.length === 0) {
-    return t("providers.apis.validate.atLeastOneSection")
-  }
+// ── Blocking problems: one predicate behind both validate() and focus ──
+/**
+ * The three per-section timeout drafts, each with the control id and message it
+ * owns. `provider-timeout.ts` decides validity — an advanced block being
+ * collapsed must not hide an out-of-contract value (a fractional `1.5` typed
+ * while it was open survives in the draft but has no native `step` check left).
+ */
+const TIMEOUT_FIELDS = [
+  {
+    key: "timeout_secs",
+    idPrefix: "timeout",
+    // 消息在求值时经 `t()` 重建（locale 切换后重新解析，与其它校验文案同口径）。
+    message: (kind: string) => t("providers.apis.validate.timeoutPositiveInteger", { kind }),
+  },
+  {
+    key: "chunk_timeout_secs",
+    idPrefix: "chunk-timeout",
+    message: (kind: string) => t("providers.apis.validate.chunkTimeoutPositiveInteger", { kind }),
+  },
+  {
+    key: "ttfb_timeout_secs",
+    idPrefix: "ttfb-timeout",
+    message: (kind: string) => t("providers.apis.validate.ttfbTimeoutPositiveInteger", { kind }),
+  },
+] as const
+
+interface SectionProblem {
+  /** Draft the problem belongs to (also the owner of the advanced block). */
+  draft: ApiDraft
+  /** DOM id of the control to focus. */
+  id: string
+  /** `true` when the control only exists once the section's advanced block is open. */
+  advanced: boolean
+  message: string
+}
+
+/**
+ * First blocking problem of the `apis` directory. `validate()` returns its
+ * message and `focusFirstInvalid()` focuses its control, so the two can never
+ * disagree about which section (and which field) is at fault.
+ */
+function firstSectionProblem(): SectionProblem | null {
   for (const d of sections.value) {
     const kind = apiKindLabels.value[d.kind]
     if (!d.base_url.trim()) {
-      return t("providers.apis.validate.baseUrlRequired", { kind })
+      return {
+        draft: d,
+        id: `base-url-${d.uid}`,
+        advanced: false,
+        message: t("providers.apis.validate.baseUrlRequired", { kind }),
+      }
     }
     const jsonError = sectionJsonError(d)
     if (jsonError) {
-      return t("providers.apis.validate.sectionPrefix", { kind, error: jsonError })
+      return {
+        draft: d,
+        id: `base-url-${d.uid}`,
+        advanced: true,
+        message: t("providers.apis.validate.sectionPrefix", { kind, error: jsonError }),
+      }
     }
-    if (d.timeout_secs.trim() && parseOptionalNumber(d.timeout_secs) === undefined) {
-      return t("providers.apis.validate.timeoutNonNegative", { kind })
-    }
-    if (d.chunk_timeout_secs.trim() && parseOptionalNumber(d.chunk_timeout_secs) === undefined) {
-      return t("providers.apis.validate.chunkTimeoutNonNegative", { kind })
-    }
-    if (d.ttfb_timeout_secs.trim() && parseOptionalNumber(d.ttfb_timeout_secs) === undefined) {
-      return t("providers.apis.validate.ttfbTimeoutNonNegative", { kind })
+    for (const field of TIMEOUT_FIELDS) {
+      if (!isValidTimeoutSecs(d[field.key])) {
+        return {
+          draft: d,
+          id: `${field.idPrefix}-${d.uid}`,
+          advanced: true,
+          message: field.message(kind),
+        }
+      }
     }
   }
   if (protocolKeys.value.length > 1 && !fallbackValue.value) {
-    return t("providers.apis.validate.fallbackRequired")
+    const first = sections.value.find((d) => PROTOCOL_KINDS.has(d.kind))
+    if (first) {
+      return {
+        draft: first,
+        id: `fallback-radio-${first.uid}`,
+        advanced: false,
+        message: t("providers.apis.validate.fallbackRequired"),
+      }
+    }
   }
   return null
 }
 
-defineExpose({ validate })
+function validate(): string | null {
+  if (sections.value.length === 0) {
+    return t("providers.apis.validate.atLeastOneSection")
+  }
+  return firstSectionProblem()?.message ?? null
+}
+
+// ── Error focus (used by the add form to route validation failures) ──
+const root = ref<HTMLElement | null>(null)
+
+function focusById(id: string): boolean {
+  const el = root.value?.querySelector<HTMLElement>(`[id="${id}"]`) ?? null
+  if (!el) return false
+  el.focus()
+  return true
+}
+
+/** Expand a section's advanced block so its inline error is rendered. */
+async function openAdvanced(d: ApiDraft) {
+  if (d.advancedOpen) return
+  d.advancedOpen = true
+  await nextTick()
+}
+
+/**
+ * Focus the control behind the first message `validate()` would return, so the
+ * caller can route the user to the offending field instead of only showing a
+ * banner (a section's inputs live in this panel, some behind "advanced").
+ * Returns `false` when nothing actionable exists.
+ */
+async function focusFirstInvalid(): Promise<boolean> {
+  if (sections.value.length === 0) return focusById("api-kind-select")
+  const problem = firstSectionProblem()
+  if (!problem) return false
+  if (problem.advanced) await openAdvanced(problem.draft)
+  return focusById(problem.id)
+}
+
+defineExpose({ validate, focusFirstInvalid })
 </script>
 
 <template>
-  <div class="min-w-0 space-y-4">
+  <div ref="root" class="min-w-0 space-y-4">
     <div v-if="availableKinds.length > 0" class="flex items-center gap-2">
       <Select v-model="newKind">
-        <SelectTrigger class="w-56">
+        <SelectTrigger id="api-kind-select" class="w-56">
           <SelectValue :placeholder="$t('providers.apis.addSectionPlaceholder')">{{
             newKind ? apiKindLabels[newKind] : $t("providers.apis.addSectionPlaceholder")
           }}</SelectValue>
@@ -455,7 +556,8 @@ defineExpose({ validate })
               }}</FieldLabel>
               <Input
                 :id="`timeout-${d.uid}`"
-                type="number"
+                :type="timeoutInputType"
+                :inputmode="timeoutInputMode"
                 :model-value="d.timeout_secs"
                 class="w-24"
                 :placeholder="$t('common.inherit')"
@@ -472,7 +574,8 @@ defineExpose({ validate })
               }}</FieldLabel>
               <Input
                 :id="`chunk-timeout-${d.uid}`"
-                type="number"
+                :type="timeoutInputType"
+                :inputmode="timeoutInputMode"
                 :model-value="d.chunk_timeout_secs"
                 class="w-24"
                 :placeholder="$t('common.inherit')"
@@ -490,7 +593,8 @@ defineExpose({ validate })
               }}</FieldLabel>
               <Input
                 :id="`ttfb-timeout-${d.uid}`"
-                type="number"
+                :type="timeoutInputType"
+                :inputmode="timeoutInputMode"
                 :model-value="d.ttfb_timeout_secs"
                 class="w-24"
                 :placeholder="$t('common.inherit')"

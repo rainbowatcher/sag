@@ -221,6 +221,7 @@ function removeModel(name: string) {
           <Tooltip v-if="modelTestStates">
             <TooltipTrigger as-child>
               <Button
+                type="button"
                 variant="ghost"
                 size="icon-sm"
                 :disabled="modelTestStates[model]?.loading"
@@ -262,6 +263,7 @@ function removeModel(name: string) {
           <Tooltip v-if="providerName">
             <TooltipTrigger as-child>
               <Button
+                type="button"
                 variant="ghost"
                 size="icon-sm"
                 :title="$t('providers.models.createRouteTitle')"
@@ -276,7 +278,7 @@ function removeModel(name: string) {
             </TooltipContent>
           </Tooltip>
 
-          <Button variant="ghost" size="icon-sm" @click="removeModel(model)">
+          <Button type="button" variant="ghost" size="icon-sm" @click="removeModel(model)">
             <Trash2 class="text-destructive h-3 w-3" />
           </Button>
         </ItemActions>
