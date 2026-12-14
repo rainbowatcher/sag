@@ -118,7 +118,7 @@
 | Rust 二进制 | `cargo run` 的 debug 实例 | `./target/release/sag`（事先 `just build-test`） |
 | 前端 | Vite dev server 独立 HMR | emit 后的产物通过 `rust-embed` 嵌入二进制（`--features embed-ui`） |
 | 默认端口 | 37210（读 `gateway.toml`） | 37211（读 `gateway.test.toml`） |
-| 状态目录 | `.dev/xdg/{config,data,state}` | `.test-env/{pid,lock,build-info.json,stderr.log}` + `.test-env/xdg/` |
+| 状态目录 | `.dev/xdg/{config,data,state}` | `.test-env/{pid,lock,build-info.json,guard,stderr.log}` + `.test-env/xdg/` |
 | 日志（仅非 TTY） | `.dev/xdg/state/sag/logs/sag.log.YYYY-MM-DD`（`XDG_STATE_HOME` → `.dev/xdg/state`，每日滚动，tracing-appender 写入；`just dev` 的 stdout 走管道故为非 TTY，dev.py 捕获该管道并以 `[BE]` 标签回显；TTY 下直接 `just run` 只输出终端、不写文件） | `.test-env/xdg/state/sag/logs/sag.log.YYYY-MM-DD`（每日滚动，grep 友好；stdout 重定向到 DEVNULL，**stderr 捕获到 `.test-env/stderr.log`**） |
 | 配置 | `gateway.toml`；fallback 为 `.dev/xdg/config/sag/gateway.toml`（`XDG_CONFIG_HOME` → `.dev/xdg/config`） | `gateway.test.toml`（从 `gateway.test.example.toml` 复制） |
 | SQLite | `.dev/xdg/data/sag/analytics.db`（`XDG_DATA_HOME` → `.dev/xdg/data`） | `.test-env/xdg/data/sag/analytics-test.db` |
@@ -130,8 +130,8 @@
 just build-test                # 一次性：pnpm build UI → cargo --features embed-ui
 just test-env start            # 后台拉起，写入 .test-env/{pid,lock,build-info.json}
 just test-env status           # 查看 pid / 启动时间 / uptime / binary mtime / config mtime / log tail
-just test-env restart          # 原子 stop+start（中途失败回滚状态文件）
-just test-env stop             # SIGTERM → 5s grace → SIGKILL
+just test-env restart          # 优雅重启：SIGTERM → 等旧进程真正退出（无 deadline、不 SIGKILL）→ start
+just test-env stop             # SIGTERM → 5s grace → SIGKILL（应急路径，会截断在途响应）
 ```
 
 ### 默认子命令：status（不是 start）
@@ -167,7 +167,9 @@ SAG 遵循 XDG 标准（`sag-core/src/paths.rs` 是唯一解析点）：配置 �
 
 - **工作面是 `just test-env <subcommand>`**，所有子命令与 `--binary` / `--config` 参数透传给 `python3 scripts/test-env.py`。
 - **start 的 fail-fast 路径**：缺 `./target/release/sag` → exit 1 + `[ERR] binary not found ... did you run \`just build-test\`?` ；缺 `gateway.test.toml` → exit 1 + `[ERR] config not found`。Agent 拿到 exit code 后追查即可，无须自己预先验证。
-- **`_acquire_lock()`** 走 `O_CREAT | O_EXCL` 原子获取，并发 `start` 互斥；agent 调 `restart` 时无须自己加锁。
+- **状态迁移自串行化**：`start` / `stop` / `restart` 的每次状态迁移都在 `.test-env/guard` 上取短 `flock`（`start` 的占用与发布也在锁内），agent 无须自己加锁。`lock` 标记同时携带该次发布的令牌（UUID）= launcher generation：清理与发布按它判定（没有 `lock` 的遗留 PID-only 状态在 pid 指针仍指向被观察进程时照常释放），等待与信号按 OS 进程身份（`/proc` start-time，macOS / BSD 用 `ps` 的 `lstart`）判定。身份探针**来源钉死**、三态（匹配 / 确认退出 / 未知）：未知绝不当成"已退出"——drain 等待重试，连续失败约 5s 后 `restart` 以可操作错误放弃并保留状态（不发信号、不启动替代实例），`stop` 升级前复核失败以 **exit 1** 退出并保留进程与状态。`ps` 无输出且状态为正常的 0/1 时还需 `kill(pid, 0)` 的 `ESRCH` 才确认缺席（成功 / EPERM 为未知），`ps` 被信号杀死（负返回码）或带诊断输出一律为未知；该 `kill(pid, 0)` 只作佐证，不作身份、不授权发信号。
+- **`stop` 与 `restart` 的停止语义不同**：`restart` 只发 SIGTERM 且**无 deadline、永不 SIGKILL**，一直等旧进程真正退出（在途模型流可能跑几分钟），随后才 start；要强制结束在途响应只能用 `stop`（5s SIGTERM → SIGKILL）或 `kill -9`。网关自身没有 drain 超时，所以 `restart` 在遇到永不结束的请求时会一直等 —— 这是设计，不是挂死。
+- **并发契约**：`guard` 的 `flock` 不跨 drain 等待，所以 `restart` 等的时候 `stop` 仍能对同一个 PID 发信号；若另一个 `start` / `restart` 在此期间替换了实例，被取代的 `restart` 以 exit 1 退出且**不动**新手实例（check `just test-env status`）。PID 在等待期间被无关进程复用视为"旧进程已退出"：不跟随、不再发信号，`restart` 继续。
 - **PID 文件是 canonical pointer**：status 路径先看 `.test-env/pid`，再 best-effort 读 `build-info.json`（缺失时打 `(build-info.json unavailable — partial state)` 而不是硬退）。无状态目录 → exit 1 + `[ERR] no test-env state`，agent 可作为运行探针使用。
 - **日志路径**：`.test-env/xdg/state/sag/logs/sag.log.YYYY-MM-DD` 每日滚动（tracing-appender 管理；test-env 向子进程注入 `XDG_STATE_HOME=$PROJECT/.test-env/xdg/state`）；SAG 进程不会自己重开该文件，reader agent 可放心 `tail -f` 或 `grep`。非 tracing 的 stderr（panic、`Error:`）落到 `.test-env/stderr.log`，排查静默失败时优先看它。
 - **隐式前置依赖**：改 `sag-ui/**.{ts,vue}` 之后必须重跑 `just build-test`，不然 `./target/release/sag` 仍是上一版 UI；改 `gateway.test.toml` 不需重建二进制（文件级 notify 热重载）。

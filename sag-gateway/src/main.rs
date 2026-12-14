@@ -223,7 +223,11 @@ async fn run(config_path: &str) -> anyhow::Result<()> {
     let addr = parse_listen_addr(&config_handle).await?;
     info!(%addr, "gateway listening");
 
-    // 13. Start server with graceful shutdown
+    // 13. Start server with graceful shutdown. `serve_with_graceful_shutdown`
+    //     is the single wiring point for the drain signal (see its docs): it
+    //     also publishes the `InflightDrain` request extension that lets the
+    //     unbounded `/api/inflight` observation stream end on the signal
+    //     instead of deadlocking the drain against its own registry.
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Disable Nagle's algorithm on every accepted downstream connection.
     // `axum::serve` does not set TCP_NODELAY itself, and the default
@@ -234,11 +238,9 @@ async fn run(config_path: &str) -> anyhow::Result<()> {
             tracing::warn!("failed to set TCP_NODELAY on incoming connection: {err:#}");
         }
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    serve_with_graceful_shutdown(listener, app, shutdown_signal()).await?;
 
-    info!("gateway shut down");
+    info!("all connections drained, gateway shut down");
 
     // 14–15. Shut down watchers / rollup / rotation, then drain the event
     //        queue.
@@ -1379,6 +1381,54 @@ async fn shutdown_signal() {
     }
 }
 
+/// Serve `listener` + `app` until `signal` resolves, then drain every
+/// already-accepted connection before returning.
+///
+/// This is the single graceful-shutdown wiring point, shared by the production
+/// entry point and the `graceful_shutdown_*` regression tests in this file:
+///
+/// 1. a per-server `watch` channel is created here (no global state, no
+///    `AppState` field);
+/// 2. its receiver is published to the router as an
+///    [`sag_router::InflightDrain`] request extension, so the unbounded
+///    dashboard observation stream (`GET /api/inflight`) can EOF as soon as
+///    shutdown starts. It cannot wait for the in-flight registry's `watch`
+///    sender: that sender lives in `AppState`, i.e. inside this very router,
+///    so it is only dropped once the serve future completes — a circular wait;
+/// 3. the sender flips the moment `signal` resolves, right before
+///    `axum::serve` stops accepting new connections.
+///
+/// There is deliberately **no** drain timeout and no abort policy: every
+/// already-accepted connection — model streams included — runs to completion,
+/// and the future resolves only after the last one ends. A response that never
+/// terminates therefore blocks process exit indefinitely; the cutoff belongs
+/// to the operator's supervisor (or an explicit kill), never to the gateway.
+/// Only the unbounded observation stream is cut short: it carries no work of
+/// its own, and keeping it open would make every restart with the dashboard
+/// open wait for the browser.
+async fn serve_with_graceful_shutdown<L>(
+    listener: L,
+    app: axum::Router,
+    signal: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+{
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    let app = app.layer(axum::Extension(sag_router::InflightDrain::new(drain_rx)));
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            signal.await;
+            // Flip the per-server drain signal before `axum::serve` starts its
+            // own shutdown: the dashboard stream then ends as part of this
+            // drain instead of holding the process open.
+            let _ = drain_tx.send(true);
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2241,5 +2291,203 @@ mod tests {
             dropped_rx,
         )
         .await;
+    }
+
+    // ── graceful shutdown / connection drain ────────────────────────────
+
+    /// Request gate of the synthetic model-like stream below. The test
+    /// releases it only after the dashboard stream has ended, so the ordering
+    /// is deterministic — no sleep decides who wins.
+    #[derive(Clone)]
+    struct StreamGate(
+        std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    );
+
+    /// Phases of the synthetic SSE body: one frame, wait for the gate, one
+    /// final frame, EOF.
+    enum GatePhase {
+        First,
+        Wait,
+        Last,
+    }
+
+    /// A synthetic model-like streaming response: emits `data: first`, then
+    /// blocks until the test releases the gate, then emits `data: last` and
+    /// ends. This is "a response that started before shutdown", with no
+    /// upstream provider and no timing dependence.
+    async fn gated_stream(
+        axum::Extension(gate): axum::Extension<StreamGate>,
+    ) -> axum::response::Response {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        let mut gate = gate
+            .0
+            .lock()
+            .await
+            .take()
+            .expect("the gated stream is requested once per test");
+        let mut phase = GatePhase::First;
+        let body =
+            axum::body::Body::from_stream(futures_util::stream::poll_fn(move |cx| match phase {
+                GatePhase::First => {
+                    phase = GatePhase::Wait;
+                    Poll::Ready(Some(Ok::<_, std::convert::Infallible>(
+                        axum::body::Bytes::from_static(b"data: first\n\n"),
+                    )))
+                }
+                GatePhase::Wait => match std::pin::Pin::new(&mut gate).poll(cx) {
+                    Poll::Ready(_) => {
+                        phase = GatePhase::Last;
+                        Poll::Ready(Some(Ok(axum::body::Bytes::from_static(b"data: last\n\n"))))
+                    }
+                    Poll::Pending => Poll::Pending,
+                },
+                GatePhase::Last => Poll::Ready(None),
+            }));
+        axum::response::Response::builder()
+            .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+            .body(body)
+            .expect("valid streaming response")
+    }
+
+    /// Open a raw HTTP/1.1 `GET` against the test server (no HTTP client crate
+    /// needed) with `Connection: close`, so the response end is a socket EOF.
+    async fn open_get(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the test server");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write the request");
+        stream
+    }
+
+    /// Read until `needle` appears in the accumulated bytes (bounded).
+    async fn read_until(stream: &mut tokio::net::TcpStream, buf: &mut Vec<u8>, needle: &str) {
+        use tokio::io::AsyncReadExt;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(buf).contains(needle) {
+            let mut chunk = [0u8; 1024];
+            let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .expect("the socket must produce bytes")
+                .expect("socket read");
+            assert!(
+                read > 0,
+                "connection closed before {needle:?} arrived; got {:?}",
+                String::from_utf8_lossy(buf)
+            );
+            buf.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Read to EOF (bounded), appending to `buf`.
+    async fn read_to_end(stream: &mut tokio::net::TcpStream, buf: &mut Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .expect("the connection must end")
+                .expect("socket read");
+            if read == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// The production [`serve_with_graceful_shutdown`] adapter over real
+    /// localhost sockets, with the real admin router:
+    ///
+    /// - `GET /api/inflight` — the gateway's own unbounded observation stream
+    ///   — ends promptly on the shutdown signal even though the in-flight
+    ///   registry (owned by the running router) is still alive; without this
+    ///   the drain waits for a sender that only dies with the server;
+    /// - a streaming response that started *before* the signal still delivers
+    ///   its final data after it;
+    /// - the serve future resolves only after that response completed.
+    #[tokio::test]
+    async fn graceful_shutdown_ends_dashboard_stream_and_drains_started_response() {
+        // Real admin router (the actual `/api/inflight` handler) over an
+        // in-memory AppState, plus the synthetic streaming route.
+        let state = sag_state::testing::test_app_state(
+            sag_config::ConfigHandle::from_config(sag_config::gateway_config_base!()),
+            std::sync::Arc::new(RwLock::new(HashMap::new())),
+        )
+        .await;
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let gate = StreamGate(std::sync::Arc::new(tokio::sync::Mutex::new(Some(gate_rx))));
+        let app = axum::Router::<sag_state::AppState>::new()
+            .route("/stream", axum::routing::get(gated_stream))
+            .layer(axum::Extension(gate))
+            // Same mount point as `sag_router::build_router`.
+            .nest("/api", sag_admin::build_admin_routes(state.clone()))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        // The signal future stands in for `shutdown_signal()`: same adapter,
+        // same oneshot → per-server watch conversion.
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_with_graceful_shutdown(listener, app, async move {
+            let _ = signal_rx.await;
+        }));
+
+        // 1. A model-like stream starts and delivers its first frame.
+        let mut stream_conn = open_get(addr, "/stream").await;
+        let mut stream_buf = Vec::new();
+        read_until(&mut stream_conn, &mut stream_buf, "data: first").await;
+
+        // 2. The dashboard stream connects and is idle (registry alive).
+        let mut inflight_conn = open_get(addr, "/api/inflight").await;
+        let mut inflight_buf = Vec::new();
+        read_until(&mut inflight_conn, &mut inflight_buf, "event: inflight").await;
+
+        // 3. SIGTERM-equivalent: the adapter flips its per-server drain watch.
+        signal_tx.send(()).expect("server task alive");
+
+        // 4. The dashboard stream must EOF promptly while the registry is
+        //    still alive (the streaming response below is still in flight).
+        read_to_end(&mut inflight_conn, &mut inflight_buf).await;
+
+        // 5. The started response is still open, so the server cannot have
+        //    exited: `axum::serve` waits for every accepted connection.
+        assert!(
+            !server.is_finished(),
+            "the server must still be draining the in-flight response"
+        );
+
+        // 6. Release the response: its final data must still arrive after the
+        //    shutdown signal.
+        gate_tx.send(()).expect("the gated handler is waiting");
+        read_until(&mut stream_conn, &mut stream_buf, "data: last").await;
+        read_to_end(&mut stream_conn, &mut stream_buf).await;
+        let body = String::from_utf8_lossy(&stream_buf);
+        assert!(
+            body.contains("data: first"),
+            "the response lost its first frame: {body:?}"
+        );
+        assert!(
+            body.contains("data: last"),
+            "the response lost its final frame: {body:?}"
+        );
+
+        // 7. Only now does the serve future resolve.
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must exit after the last connection ends")
+            .expect("serve task must not panic")
+            .expect("serve must return Ok");
     }
 }

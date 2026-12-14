@@ -27,5 +27,10 @@ pub mod admin {
     pub use sag_admin::build_admin_routes;
 }
 
+// 网关的 serve 适配器把它作为请求 extension 注入：无终止条件的
+// `GET /api/inflight` 观察流必须随关闭信号 EOF，否则 drain 会与路由自身
+// 持有的 in-flight 注册表互相等待。
+pub use sag_admin::admin_inflight::InflightDrain;
+
 // ── 自有模块的重导出 ─────────────────────────────────────────────
 pub use routes::*;

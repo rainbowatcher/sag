@@ -1,6 +1,6 @@
 ---
 created: 2026-06-03
-updated: 2026-10-25
+updated: 2026-12-14
 ---
 
 # 架构
@@ -36,7 +36,30 @@ updated: 2026-10-25
 7. 构建 AppState + DispatchRuntime
 8. 构建 Axum 路由器 + 中间件链
 9. bind + listen，注册 shutdown signal handler
-10. shutdown 时：停止 server → 关闭热重载 → 等待分析任务完成 → WorkGuard drop（flush 日志）
+10. shutdown 时：停止 accept 新连接并等待已接受连接上的响应全部结束（drain）→ 关闭热重载 → 等待分析任务完成 → WorkGuard drop（flush 日志）
+
+### 优雅关闭与连接 drain
+
+正常路径：
+
+- 进程收到 `SIGINT` 或 `SIGTERM` 后**立即停止接受新连接**，已建立的连接继续服务；两者的行为完全相同，只有日志文案不同。
+- 已接受连接上的响应都跑到自然结束：模型 SSE 流、普通 JSON 响应一律不截断。进程在所有连接结束后才继续后续收尾（关闭 watcher → 等待分析后台任务 → 排空事件队列 → flush 日志）并退出。
+- 日志用两行标示边界：`received SIGTERM/SIGINT, shutting down`（开始 drain）与 `all connections drained, gateway shut down`（drain 完成）。
+- 管理面板的 `GET /api/inflight` 是唯一在信号上被**主动结束**的响应：它是一条无终止条件的观察流、不承载业务工作，因此在关闭信号上以正常 EOF 结束（不合成错误帧，不发终止事件），即使 in-flight 注册表仍然存活。若该订阅在信号**之后**才第一次被轮询，也同样直接 EOF、不补发连接时的快照帧。快照帧格式、心跳与响应头在关闭信号之前不受影响。
+
+边界与错误路径：
+
+- 网关**没有** drain 截止时间、取消或中断策略：一个语义上永不结束的请求会让进程无限期等待，强制结束只能靠外部 `SIGKILL`（或 supervisor 的强制终止）。
+- 没有第二次信号升级：信号被接管后，重复 `SIGINT` / `SIGTERM` 不会强制退出。
+- 没有任何 draining / readiness 状态暴露：不新增健康检查端点，也不在 drain 期间返回 503。drain 期间新连接直接不可用（listening socket 已停止 accept），客户端需要重试。
+- drain 期间被 supervisor 强制终止时，正在写的响应被截断：客户端看到连接中断，且没有 `[DONE]` / `message_stop` 这类终止符。
+
+运维约定：
+
+- 生产 supervisor 的强制终止时间必须大于最长在途响应，否则"不打断完整结束"无从保证；仓库不提供生产 unit（systemd / docker compose），该策略由部署方负责。
+- 仓库内的重启入口是测试轨启动器：`just test-env restart` 发 `SIGTERM` 后**无 deadline、永不 `SIGKILL`** 地等待旧进程真正退出，随后才启动新实例；`just test-env stop` 保留 5 秒 `SIGTERM` → `SIGKILL` 的应急语义（会截断在途响应）。
+- 启动器的并发契约：状态迁移由 `.test-env/guard` 上的短 `flock` 串行化（drain 等待期间不持锁，所以显式 `stop` 仍能对同一个 PID 发信号）；**清理与发布**按 launcher generation（`lock` 标记里每次占用实例时写入的新发布令牌）判定，**等待与信号**按 OS 进程身份（`/proc` start-time，macOS / BSD 用 `ps` 的 `lstart`，来源在观察开始时钉死）判定。被并发操作取代的 `restart` 以失败退出且不动新手实例；PID 在等待期间被无关进程复用时视为旧进程已退出，不跟随、不再发信号，重启继续。身份探针失败是"未知"而非"已退出"：等待重试，持续失败则 `restart` / `stop` 以可操作错误退出并保留状态（不发信号、不启动替代实例、不清理）；`stop` 的 SIGKILL 复核不可用时同样以非零退出并保留状态。`ps` 无输出且状态为正常的 0/1 时仍需 `kill(pid, 0)` 返回 `ESRCH` 才确认缺席（成功 / EPERM 均为未知），该 `kill(pid, 0)` 只作佐证、不作身份、不授权发信号；没有 `lock` 的遗留 PID-only 状态在 pid 指针仍指向被观察进程时照常被 `stop` 释放。
+- 重启仍不是零停机（旧进程退出前没有新实例），也不是"任意两次并发命令的原子事务"：没有 pidfd 时身份复核与 `kill` 是两次系统调用，`guard` 只约束协作的 launcher；遗留的裸 pid 文件没有原始身份，无法区分真实例与复用该号的无关进程（已知限制）。
 
 ### 请求生命周期
 
@@ -104,3 +127,4 @@ Client → Router (auth → trace → http_log → rate_limit) → Dispatch
 - [0002 版本升级提交按实际变更文件过滤](changes/0002-version-bump-commit-files.md)
 - [0003 HTTP 响应压缩：SSE 防护头、UI 构建期预压缩、动态压缩层](changes/0003-http-response-compression.md)
 - [0004 内嵌 UI 静态服务：缓存分档、兜底收窄、零拷贝与 ETag](changes/0004-ui-static-cache-and-fallback.md)
+- [0005 优雅重启：连接 drain、观察流短路与无截止时间的重启](changes/0005-graceful-restart.md)

@@ -99,8 +99,8 @@ CMD ["sag", "--config", "/etc/sag/gateway.toml"]
 just build-test        # 一次性：pnpm build UI → cargo --features embed-ui
 just test-env start    # 后台拉起，pid / lock / build-info 写入 .test-env/
 just test-env status   # 查 pid / uptime / binary mtime / config mtime / log tail
-just test-env restart  # 原子 stop+start
-just test-env stop     # SIGTERM → 5s grace → SIGKILL
+just test-env restart  # SIGTERM → 等旧进程真正退出（无 deadline，不 SIGKILL）→ start
+just test-env stop     # SIGTERM → 5s grace → SIGKILL（应急路径，会截断在途响应）
 ```
 
 > **默认行为提醒**：裸 `just test-env`（不带子命令）等价于 `just test-env status`，源自 `scripts/test-env.py` 中 argparse `args.cmd` 为 `None` 时 fallback 到 `cmd_status()` 的有意设计 —— status 是 read-only、作默认安全。想真正启动 gateway 必须**显式**写 `just test-env start`。无参调用看到 `[ERR] no test-env state` 不是错，是状态为空指针 —— 此时跑 `just test-env start` 即可拉起。
@@ -118,6 +118,52 @@ SAG 遵循 XDG Base Directory 标准，在非 TTY 环境（生产部署、test-e
 
 `just test-env status` 会从最新的轮转日志文件中读取末尾 20 行，并在存在时展示 `.test-env/stderr.log` 的末尾内容。
 
-## 优雅关闭
+## 优雅关闭与重启
 
-SAG 处理 `SIGINT` 与 `SIGTERM` 信号以实现优雅关闭，允许正在处理的请求完成。`just test-env stop` 走 SIGTERM → SIGKILL 升级路径：先发 SIGTERM，5 秒宽限期内进程自行退出则成功，否则 SIGKILL 兜底。
+SAG 处理 `SIGINT` 与 `SIGTERM` 信号以实现优雅关闭：收到信号后**立即停止接受新连接**，已建立的连接继续服务，进程等它们全部结束后才做后续收尾（关闭热重载 / 轮转调度器 → 排空分析事件队列 → 退出）。日志里能看到两行边界：`received SIGTERM, shutting down`（开始 drain）与 `all connections drained, gateway shut down`（drain 完成）。
+
+### 没有自动截止时间
+
+网关自身**不设 drain 超时、不取消、不中断**：已接受连接上的响应（模型 SSE 流、普通 JSON 响应）都跑到自然结束。因此
+
+- 一个语义上永不结束的请求（例如上游一直不关闭流的模型调用）会让进程**无限期等待**——这是有意行为，让"连接正常结束再重启"成立；要不要切断只能由外部决定；
+- drain 期间**新连接不可用**：listening socket 已停止 accept，客户端在这段时间拿到的是连接失败 / 重试，直到新实例起来。不是零停机；
+- 关闭没有"第二次信号升级"：`tokio::signal` 接管信号后，再发一次 `SIGINT` / `SIGTERM` 不会强制退出，只有 `SIGKILL` 能立刻结束进程。
+
+**唯一的例外是管理面板的 `GET /api/inflight`**：它是一条无终止条件的观察流（面板打开时每秒都在挂着），不含任何业务工作。若等它自然结束，进程会等浏览器关页面——所以它随同一个关闭信号立即以正常 EOF 结束（不是错误帧，客户端重连即可）。模型流不受此影响，照常跑完。
+
+### supervisor 必须给足 drain 时间
+
+仓库本身**不提供生产 unit**（没有 systemd / docker compose 文件），生产侧的 stop 策略由部署方决定：
+
+- `docker stop` 默认 10 秒后 `SIGKILL`、systemd 默认 `TimeoutStopSec=90`；只要它们的强制终止早于最长在途响应，正在写的响应就会被截断（客户端看到连接中断，且没有 `[DONE]` / `message_stop` 这类终止符）。
+- 需要"不被打断的完整结束"时，请把 supervisor 的 stop 超时设为大于最长可能响应（或设为无限），并让新实例在旧进程退出后启动（端口占用会导致新实例 bind 失败）。
+- 应急切断：`kill -9 <pid>`，或 test-env 轨的 `just test-env stop`。
+
+### `just test-env restart` 的语义
+
+仓库内唯一的"重启"入口是测试轨启动器：
+
+| 命令 | 行为 |
+|---|---|
+| `just test-env restart` | `SIGTERM` → **无 deadline、永不 SIGKILL** 地等待旧进程真正退出 → 清状态 → 启动新实例。在途响应因此总能跑完 |
+| `just test-env stop` | `SIGTERM` → 5 秒宽限 → `SIGKILL`。**应急路径**，会截断在途响应 |
+
+`restart` 遇到缺失 / 陈旧 pid 文件、进程已自行退出（含 Linux 容器里未被 reaped 的僵尸进程）都会当作"已停止"继续启动。`restart` 期间旧进程退出前不会有新实例，所以重启窗口内请求会失败。
+
+### 并发操作与恢复契约
+
+启动器的状态迁移动由 `.test-env/guard` 上的 `flock` 串行化（短临界区：快照、发信号、清理、`start` 的占用与发布），**drain 等待期间不持锁**，所以 `restart` 正在等的时候显式 `stop` 仍然能对同一个 PID 发信号。两个独立作用域：
+
+- **launcher generation**（`lock` 标记里的发布令牌：`_acquire_lock` 每次占用实例都写入一枚新 UUID）决定**清理与发布**：状态已被并发操作重新发布（令牌变了）时，旧操作不删、不覆盖新手实例。刻意不用 pid 文件的 inode / mtime 当 generation —— inode 会被回收，"每次发布都有不同 inode"并不成立。没有 `lock` 的**遗留 PID-only 状态**（只有 pid 指针）用「尚无更新发布 + pid 指针仍指向被观察的进程」判定，`stop` 成功结束后照样释放它，不会留下 stale 指针。
+- **OS 进程身份**（Linux `/proc/<pid>/stat` 的 start-time；macOS / BSD 用 `ps -o stat= -o lstart=`，秒级）决定**等待与信号**：PID 在等待期间被无关进程复用时视为"旧进程已退出"，绝不会跟到、也不会再向复用者发信号；重启照常继续。观察开始时**钉死一个探针来源**，之后只用它；探针读不到（`ps` 起不来、`ps` 被信号杀死即负返回码、`/proc` 读失败、带诊断输出或无法解析）是"未知"而**不是**"已退出"：drain 等待会重试，连续失败约 5s 后 `restart` 放弃并以可操作错误退出（保留状态、不再发信号、不启动替代实例），`stop` 则等满自己的 5s 上限、升级前复核失败就以 **exit 1** 退出并保留进程与状态（自动化不会把失败的应急停止当成成功）。`ps` 无输出且状态为正常的 0/1 时只算"候选缺席"，还要 `kill(pid, 0)` 拿到 `ESRCH` 才算确认退出；成功（进程还在）或 EPERM 都算未知。`kill(pid, 0)` 只用于这一步**佐证**，从不作为身份令牌、也从不授权发信号 —— 不存在"退化为 `kill(pid, 0)` 存在性"的兜底（那无法区分 pid 复用）。
+
+由此得到：
+
+- 两个并发 `restart`：一个完成替换并发布新实例，另一个在等待结束后发现 generation 变了，以 exit 1 + 日志放弃，**不动**新手实例，也不产生第二个进程；
+- `restart` 等待中执行显式 `stop`：`stop` 按自己的 5s 上限切断并释放状态，`restart` 随后正常启动一个新实例；再执行 `start` 会因实例已在运行而被拒绝（不会出现两个未跟踪的进程）；
+- `start` 的僵尸 / 陈旧状态清理是整组（pid + lock + build-info）的原子占位，不会先删 pid 再被旧 lock 挡住。
+
+**遗留状态回退**：早期版本写的 `lock` 没有令牌（空文件）。这种状态下没有 generation 可比，启动器退回「没有更新的发布 + pid 指针一致」判定，因此无法区分"旧进程已退出"与"新 launcher 恰好复用了同一个 pid"。
+
+**平台限制**：没有 pidfd（Python 未暴露 `pidfd_send_signal`），身份复核与 `kill` 是两次独立系统调用；`guard` 只对同一 launcher 的协作进程生效（它不约束任意外部 `kill`），且只能把 TOCTOU 窗口压到临界区内。若 pid 文件是遗留的裸 pid（没有本次捕获的原始身份），`stop` 无法区分"真实例"与"复用该号的无关进程"——这一点无法从既有状态里恢复。

@@ -41,6 +41,11 @@ uuid = { workspace = true }
 # Test-only: assert on the raw `call_logs` / `sqlite_master` state that the
 # rotation scheduler produces (the crate has no other SQL surface).
 sqlx = { workspace = true }
+# Test-only: the graceful-shutdown regression serves the *real* admin router
+# (`GET /api/inflight`) next to a synthetic streaming route.
+sag-admin = { path = "../sag-admin" }
+# Test-only: `stream::poll_fn` builds the gated synthetic streaming body.
+futures-util = { workspace = true }
 
 [features]
 # When on, sag-ui/dist/ is rolled into the binary at compile time.
