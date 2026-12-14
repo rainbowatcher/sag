@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Info, Loader2 } from "@lucide/vue"
-import { ref } from "vue"
+import { computed, ref } from "vue"
 import { toast } from "vue-sonner"
 import ApisEditor from "@/components/providers/ApisEditor.vue"
 import ProviderAdvancedTab from "@/components/providers/ProviderAdvancedTab.vue"
@@ -15,11 +15,14 @@ import { useProviderProbe } from "@/composables/useProviderProbe"
 import { useResponsiveModal } from "@/composables/useResponsiveModal"
 import { toChatIrFallback } from "@/lib/apis-catalog"
 import { t } from "@/lib/i18n"
+import { timeoutSecsValue } from "@/lib/provider-timeout"
+import { routeNeedsProviderSave } from "@/lib/quickRoute"
+import type { QuickRouteTarget } from "@/lib/quickRoute"
 import { getErrorMessage } from "@/lib/utils"
 import { useProviderStore } from "@/stores/providers"
 import type { Provider, ProxyMode } from "@/types/api"
 
-const { Modal } = useResponsiveModal()
+const { isDesktop, Modal } = useResponsiveModal()
 
 const store = useProviderStore()
 
@@ -30,18 +33,48 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   updated: []
+  /** Provider saved *and* the quick-route continuation was confirmed. */
+  continueRoute: [target: QuickRouteTarget]
 }>()
 
 const open = ref(true)
 const saving = ref(false)
 const apiError = ref("")
 
+// ── Quick-route continuation intent ─────────────────────────────────
+// Set only by "save and continue", owned by exactly one save attempt and
+// consumed on success; validation/API failures clear it so a later plain save
+// never continues a stale route intent.
+const routeIntent = ref<string | null>(null)
+
+function takeRouteIntent(): string | null {
+  const model = routeIntent.value
+  routeIntent.value = null
+  return model
+}
+
 function onOpenChange(v: boolean) {
+  // A pending PUT owns the dialog: a delayed error must not land on an
+  // unmounted form (Escape / overlay / close button / drawer drag all funnel
+  // through here). The `finally` in `handleSubmit` restores dismissal.
+  if (!v && saving.value) return
   if (!v) emit("close")
 }
 
+function preventDismissWhileSaving(event: Event) {
+  if (saving.value) event.preventDefault()
+}
+
+// Vaul gates drag / overlay / Escape behind `dismissible`; the desktop Dialog
+// needs its own guards (bound on the content below).
+const modalRootProps = computed(() => (isDesktop.value ? {} : { dismissible: !saving.value }))
+
 // ── Basic fields ─────────────────────────────────────────────
-const timeoutSecs = ref(props.provider.timeout_secs)
+// Raw input text (not `Number()`): a `type=number` field reports `""` for
+// in-progress text such as `1e`, which would look like "unset" and could be
+// submitted as an omitted/zero value. `provider-timeout.ts` owns the verdict,
+// same as the add form and the per-API fields.
+const timeoutSecs = ref(String(props.provider.timeout_secs))
 
 // ── Proxy mode ───────────────────────────────────────────────
 // Initialize from the saved provider; the current in-memory selection is
@@ -106,9 +139,28 @@ const {
 
 // ── Submit ───────────────────────────────────────────────────
 async function handleSubmit() {
+  // One PUT per attempt, even if the footer button and the contextual action
+  // are triggered in the same tick.
+  if (saving.value) return
+  const routeModel = takeRouteIntent()
   apiError.value = ""
   saving.value = true
   try {
+    // Basic timeout is a required persisted value: raw text is parsed with the
+    // shared contract (empty / `1e` / `1.5` / `0` invalid, `1e3` = 1000), so a
+    // malformed edit can never turn into an omitted or zero PUT value.
+    const parsedTimeout = timeoutSecsValue(timeoutSecs.value)
+    if (parsedTimeout === undefined) {
+      apiError.value = t("providers.form.timeoutPositiveInteger")
+      return
+    }
+
+    // Immutable snapshot of this attempt's model list: the post-save jump must
+    // be judged on exactly the list that was sent (an unchanged list uses a
+    // copy of the persisted/effective models).
+    const savedName = props.provider.name
+    const savedModels = [...enabledModels.value]
+
     const validKeys = apiKeys.value.filter((k) => k.trim())
     const payload: Record<string, any> = {}
 
@@ -131,8 +183,8 @@ async function handleSubmit() {
     // valid fallbacks, so they are sent as `null` (cleared).
     payload.fallback = toChatIrFallback(fallback.value)
 
-    if (timeoutSecs.value !== props.provider.timeout_secs) {
-      payload.timeout_secs = timeoutSecs.value
+    if (parsedTimeout !== props.provider.timeout_secs) {
+      payload.timeout_secs = parsedTimeout
     }
 
     const parsedHeaders = headersMap()
@@ -166,10 +218,8 @@ async function handleSubmit() {
       payload.strip_fields = parsedStripFields
     }
 
-    if (
-      JSON.stringify(enabledModels.value) !== JSON.stringify(props.provider.enabled_models ?? [])
-    ) {
-      payload.enabled_models = enabledModels.value
+    if (JSON.stringify(savedModels) !== JSON.stringify(props.provider.enabled_models ?? [])) {
+      payload.enabled_models = savedModels
     }
 
     // Always send the current proxy mode — an explicit "inherit" is required
@@ -178,6 +228,21 @@ async function handleSubmit() {
 
     await store.updateProvider(props.provider.name, payload)
     toast.success(t("providers.toast.updated", { name: props.provider.name }))
+
+    // The saved snapshot is the oracle: an unrestricted (empty) list or one
+    // that contains the model can route right away; anything else falls back
+    // to the plain close (no route, no second save). The model must still be
+    // in the sent list — an empty list is not permission to route a removed
+    // candidate.
+    if (
+      routeModel &&
+      savedModels.includes(routeModel) &&
+      !routeNeedsProviderSave({ name: savedName, enabledModels: savedModels }, routeModel)
+    ) {
+      emit("continueRoute", { provider: savedName, model: routeModel })
+      return
+    }
+
     emit("updated")
   } catch (e: any) {
     if (apiError.value) return
@@ -188,11 +253,36 @@ async function handleSubmit() {
     saving.value = false
   }
 }
+
+/** Explicit "save and continue": one save attempt carrying the route intent. */
+function onSaveAndContinue(model: string) {
+  // Stale-model guard: the prompt's target must still be a selected model.
+  if (saving.value || !enabledModels.value.includes(model)) return
+  routeIntent.value = model
+  void handleSubmit()
+}
+
+/**
+ * Parent-side lock for the model list while `PUT` is pending: the child's
+ * `disabled` prop only lands on the next render, so a badge/option activation
+ * in the same tick as the save start is dropped here instead.
+ */
+function onEnabledModelsUpdate(next: string[]) {
+  if (saving.value) return
+  enabledModels.value = next
+}
 </script>
 
 <template>
-  <component :is="Modal.Root" :open="open" @update:open="onOpenChange">
-    <component :is="Modal.Content" class="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-2xl">
+  <component :is="Modal.Root" :open="open" v-bind="modalRootProps" @update:open="onOpenChange">
+    <component
+      :is="Modal.Content"
+      class="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-2xl"
+      :show-close-button="isDesktop ? !saving : undefined"
+      @escape-key-down="preventDismissWhileSaving"
+      @pointer-down-outside="preventDismissWhileSaving"
+      @interact-outside="preventDismissWhileSaving"
+    >
       <component :is="Modal.Header" class="shrink-0">
         <component :is="Modal.Title" class="flex items-center gap-1.5">
           {{ provider.name }}
@@ -219,7 +309,12 @@ async function handleSubmit() {
       </div>
 
       <div class="min-w-0 flex-1 overflow-y-auto px-2 pb-4 sm:px-6">
-        <Tabs default-value="basic">
+        <!-- All four panels stay mounted: `ApisEditor` owns the `apis` draft and
+             its `validate()`, so the model tab's "save and continue" must run
+             the very same validation as the footer button. Unmounting a hidden
+             panel would leave `apisEditor` null and silently skip that check
+             (see ProviderAddForm, same layout). -->
+        <Tabs default-value="basic" :unmount-on-hide="false">
           <TabsList class="mb-4">
             <TabsTrigger value="basic">{{ $t("providers.tabs.basic") }}</TabsTrigger>
             <TabsTrigger value="apis">{{ $t("providers.tabs.apis") }}</TabsTrigger>
@@ -228,35 +323,45 @@ async function handleSubmit() {
           </TabsList>
 
           <!-- ─── Tab: Basic ──────────────────────────────────── -->
-          <TabsContent value="basic" class="grid grid-cols-2 gap-4">
-            <div class="flex items-center justify-between gap-4">
-              <FieldLabel class="shrink-0">{{ $t("common.name") }}</FieldLabel>
-              <Input
-                :model-value="provider.name"
-                disabled
-                class="bg-muted text-muted-foreground w-full max-w-56 min-w-0"
+          <TabsContent value="basic" force-mount class="data-[state=inactive]:hidden">
+            <div class="grid grid-cols-2 gap-4">
+              <div class="flex items-center justify-between gap-4">
+                <FieldLabel class="shrink-0">{{ $t("common.name") }}</FieldLabel>
+                <Input
+                  :model-value="provider.name"
+                  disabled
+                  class="bg-muted text-muted-foreground w-full max-w-56 min-w-0"
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-4">
+                <FieldLabel for="edit-timeout-secs" class="shrink-0">{{
+                  $t("providers.form.timeoutLabel")
+                }}</FieldLabel>
+                <Input
+                  id="edit-timeout-secs"
+                  type="text"
+                  inputmode="numeric"
+                  :model-value="timeoutSecs"
+                  class="w-24"
+                  @input="timeoutSecs = ($event.target as HTMLInputElement).value"
+                />
+              </div>
+
+              <ProviderBasicFields
+                v-model:api-keys="apiKeys"
+                v-model:key-strategy="keyStrategy"
+                v-model:proxy-mode="proxyMode"
               />
             </div>
-
-            <div class="flex items-center justify-between gap-4">
-              <FieldLabel class="shrink-0">{{ $t("providers.form.timeoutLabel") }}</FieldLabel>
-              <Input
-                type="number"
-                :model-value="timeoutSecs"
-                class="w-24"
-                @input="timeoutSecs = Number(($event.target as HTMLInputElement).value)"
-              />
-            </div>
-
-            <ProviderBasicFields
-              v-model:api-keys="apiKeys"
-              v-model:key-strategy="keyStrategy"
-              v-model:proxy-mode="proxyMode"
-            />
           </TabsContent>
 
           <!-- ─── Tab: APIs ───────────────────────────────────── -->
-          <TabsContent value="apis" class="min-w-0 space-y-4">
+          <TabsContent
+            value="apis"
+            force-mount
+            class="min-w-0 space-y-4 data-[state=inactive]:hidden"
+          >
             <ApisEditor
               ref="apisEditor"
               v-model="apis"
@@ -264,24 +369,32 @@ async function handleSubmit() {
               :api-keys="apiKeys"
               :proxy-mode="proxyMode"
               :provider-headers="headersMap()"
+              raw-timeout-inputs
             />
           </TabsContent>
 
           <!-- ─── Tab: Models ─────────────────────────────────── -->
-          <TabsContent value="models" class="space-y-3">
+          <TabsContent value="models" force-mount class="space-y-3 data-[state=inactive]:hidden">
             <ProviderModelsTab
               :provider-name="provider.name"
               :protocol-sections="protocolSections"
               :probe-api="probeApi"
+              :persisted-provider="{
+                name: provider.name,
+                enabledModels: provider.enabled_models,
+              }"
+              :disabled="saving"
               v-model:probe-kind="probeKind"
-              v-model:enabled-models="enabledModels"
+              :enabled-models="enabledModels"
+              @update:enabled-models="onEnabledModelsUpdate"
               @fetch-models="onFetchModels"
               @test-model="onTestModel"
+              @save-and-continue="onSaveAndContinue"
             />
           </TabsContent>
 
           <!-- ─── Tab: Advanced ───────────────────────────────── -->
-          <TabsContent value="advanced" class="space-y-4">
+          <TabsContent value="advanced" force-mount class="space-y-4 data-[state=inactive]:hidden">
             <ProviderAdvancedTab
               v-model:headers="headersList"
               v-model:body-overrides="bodyOverridesList"

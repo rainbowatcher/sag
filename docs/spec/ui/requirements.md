@@ -70,9 +70,9 @@ SAG UI（`sag-ui/`）是一个单页应用，通过 HTTP 调用 SAG 管理 API�
 - 添加：`ProviderAddForm` 组件，字段由 `apis` 目录（`ApisEditor` 声明的 section）驱动，不再随 provider_type 变形；基础 / APIs / 模型 / 高级四个 tab 的校验与当前停留的 tab 无关——名称、API key、`apis` 目录（至少一个 section、每个 section 的 Base URL、模型覆盖 JSON、三个超时）、高级 tab 的 `body_overrides` JSON 在**任何 tab** 上提交都被同样检查，任一失败都不发请求
 - 新建表单的校验失败必须把用户带到出错处：名称 → 基础 tab 并聚焦名称输入（`aria-invalid` + 字段错误文本可见）；key → 基础 tab 并聚焦第一个 key 输入；`apis` → APIs tab 并聚焦该错误对应的控件（错误在 section 的高级块里时该块自动展开）；`body_overrides` → 高级 tab 并聚焦该行；都定位不到时聚焦顶部错误横幅（`role=alert` 且可聚焦）
 - tab 切换不丢失草稿：四个面板常驻，`ApisEditor` 的原始输入（包括尚未能解析的 `model_overrides` JSON 文本）跨 tab 保留，校验永远针对原始草稿，不对已被丢弃非法值的 catalog 复检
-- 超时字段按后端契约校验，与控件是否挂载无关：字段本身可选（留空 = 不发送，沿用 provider 默认），一旦填写就必须是能放进 `u64` 的**正整数**（`> 0`，且不超过 `Number.MAX_SAFE_INTEGER`，否则 JSON 编码会取整）。判据看「这段原文最终会变成哪个数字」，因此 `1e3`（= `1000`）这类指数写法与 ` 30 ` 合法，而半截 / 畸形原文（`1e`、`1.5`、`-1`、`0`、`30s`）一律非法；基础 tab 的 `timeout_secs` 与每个 API section 的 `timeout_secs` / `chunk_timeout_secs` / `ttfb_timeout_secs` 共用同一判据。**新建表单**的这些输入是文本输入（`type=text` + `inputmode=numeric`），原始文本（含 `1e` 这种半截写法）在切 tab / 折叠高级块后原样保留；非法值不发请求，并切到该字段所在 tab、展开需要展开的高级块、聚焦该输入框。**编辑表单**的 section 超时仍是 `type=number`、编辑流程与整目录回写行为不变
+- 超时字段按后端契约校验，与控件是否挂载无关：字段本身可选（留空 = 不发送，沿用 provider 默认），一旦填写就必须是能放进 `u64` 的**正整数**（`> 0`，且不超过 `Number.MAX_SAFE_INTEGER`，否则 JSON 编码会取整）。判据看「这段原文最终会变成哪个数字」，因此 `1e3`（= `1000`）这类指数写法与 ` 30 ` 合法，而半截 / 畸形原文（`1e`、`1.5`、`-1`、`0`、`30s`）一律非法；基础 tab 的 `timeout_secs` 与每个 API section 的 `timeout_secs` / `chunk_timeout_secs` / `ttfb_timeout_secs` 共用同一判据。**新建表单**的这些输入是文本输入（`type=text` + `inputmode=numeric`），原始文本（含 `1e` 这种半截写法）在切 tab / 折叠高级块后原样保留；非法值不发请求，并切到该字段所在 tab、展开需要展开的高级块、聚焦该输入框（**此口径已由 0018 扩展到编辑表单**：编辑表单的基础 `timeout_secs`、每个 section 的三个超时也改为文本输入 + 同一判据——`type=number` 对 `1e` 只暴露空 `.value`，停在模型 tab 保存会把它当成「未填」并静默丢掉已配置的超时；现在畸形原文在隐藏 tab / 折叠高级块下同样保留并与可读横幅报错，不发 `PUT`，合法指数仍投影为数字（`1e3` → `1000`）。编辑表单的基础超时是必填的已持久值，清空同样按非法处理，不会静默省略）
 - 新建表单不使用浏览器原生约束校验来挡住提交：表单内不再有 `type=number` 控件，所有阻塞（名称、key、`apis` 目录、三个超时、`body_overrides` JSON）都由同一套客户端校验给出可见错误并定位到控件——不存在「浏览器静默拦截、界面毫无反应」的路径
-- 新建表单内可达的非提交动作按钮（删除 key 行、删除 KV 行、删除模型、测试模型、从模型快捷建路由）只执行自身动作：不触发 provider 表单提交、不产生 `POST /api/providers`、不关闭新建弹框（「创建路由」只在新建弹框之上再开一个确认弹框）
+- 新建表单内可达的非提交动作按钮（删除 key 行、删除 KV 行、删除模型、测试模型、从模型快捷建路由）只执行自身动作：不触发 provider 表单提交、不产生 `POST /api/providers`、不关闭新建弹框（**此口径已由 0018 修改**：从模型快捷建路由在 provider / 目标需要保存时先显示就地「保存并继续」确认，仍不提交表单、不产生 `POST /api/providers`；直接可建时在新建弹框之上再开一个确认弹框）
 - 保存失败分两类：普通失败（4xx / 5xx / 网络错误，连接仍有效）保留弹框、错误横幅与全部草稿并恢复控件；401 沿用既有安全边界——`handle401()` 清空连接并跳转 `/connect?reason=expired`，新建弹框随页面卸载而丢弃临时草稿与已填 key（不持久化 draft / 凭据，也不跨 reauth 恢复）
 - key 行的删除只做删除，不提交表单（`ApiKeyEditor` 被新建与编辑两个表单共用，行为对两者一致）
 - 保存中锁定弹框：提交与取消按钮禁用、关闭图标隐藏，桌面 Escape / 遮罩点击与移动端下拉 / 遮罩 / Escape 一律不关闭；连点或回车重复提交只产生一次请求。普通失败（连接仍有效）时弹框、错误横幅与全部草稿保留、控件恢复可用；显式取消与成功关闭照常生效；401 见上一条的安全边界
@@ -107,7 +107,19 @@ SAG UI（`sag-ui/`）是一个单页应用，通过 HTTP 调用 SAG 管理 API�
 - 会话 pin 排序与置灰（0012）：Tooltip 与浮层共用同一份排序，按存活性分组——活跃 pin（`expires_in_secs === null` 即 `session_ttl_secs = 0`、或 `> 0`）全部置顶，过期残留（`<= 0`）排在后面并置灰（Tooltip 行 `opacity-70`、浮层行 `text-muted-foreground opacity-60`）；组内保持后端返回的相对顺序（stable sort）。剩余有效期文案新增第四态：`<= 0` 显示「已过期」（复用既有 key `common.expired`，不新增 i18n key）
 - 会话 pin 预览的拉取节流与在途去重（0012）：hover / 键盘聚焦触发的拉取需**同时**满足两个条件——距上次拉取完成满 `HOVER_REFRESH_MS`（3000ms）**且**本行（该 `model` 作用域）没有在途请求；任一不满足即跳过，因此指针扫过一整列路由不会一行发一个请求，慢请求未结算时反复 hover / 聚焦也不会排入重复请求。判定按作用域：他行的在途请求不影响本行（不得拿整份 loading 映射当全局闸）。点击打开浮层时**总是重新拉取**（不走这两道闸），保证看到的是当下状态
 - 表单前置校验（0008 的「组合规则全留给后端」就此两类反案）：通配路由（`model_name = "*"`）× session-sticky、session-sticky × `pipeline = "image"` 由表单对象级 refine 直接拒绝，规则与后端 `sag-config` 的 `validate_routes` 等价；错误分别挂在 `strategy` 与 `pipeline` 字段上就地展示（新建表单的通配判定取 `model_name` 或首个 target 的 `real_model`，编辑表单取路由自身的 `model_name`），不再等提交后看顶部错误条。其余组合规则（容量为 `0` 等）仍只由后端拒绝
-- Models 列表中的「Create route」快捷建单：确认弹框，也使用同一双轨形态（移动端会出现抽屉套抽屉）
+- Models 列表中的「Create route」快捷建单：确认弹框，也使用同一双轨形态（移动端会出现抽屉套抽屉）；保存门禁与「保存并继续」见下一条（0018）
+- 模型快捷建路由的保存门禁与保存后继续（0018）：
+  - 每个模型行都有入口，包括新建表单里尚未填写 provider 名称时（否则名称必填校验不可达）
+  - 资格只看**已持久化**的 provider（已保存名称 + 已保存的 `enabled_models`）与所点模型：provider 未持久化 → 需要保存；`enabled_models` 为空 → 不需要保存（草稿模型也能直接建路由，后端此时不校验 allowlist）；非空且包含该模型 → 不需要保存；非空且不含 → 需要保存。不得用草稿名称推断，也不得从列表 store 反推（provider 列表带服务端 `?apis=` 过滤，可能不含该 provider）
+  - 需要保存时先显示**就地**的显式确认（上下文标题 + 说明 + 取消 / 「保存并继续」），不保存、不发请求；确认后提示先消失，再走与该表单页脚按钮**完全相同**的校验与保存（编辑表单在模型 tab 上同样要跑 `ApisEditor` 校验并保留 API 草稿）；保存成功后才打开既有的路由确认弹框，用保存成功的名称与所选模型预填路由名，用户最终确认后才会 `POST /api/routes`
+  - 就地确认只对仍然存在的候选有效：被提示的模型从行内删除或经 combobox 取消勾选时，提示当场消失；确认时再复核一次勾选集合，父表单也复核一次，因此「先删掉再确认」「同一 tick 删除 + 确认」都不会保存或建路由。空 allowlist 只表示后端不限制，不得据此为一个已删除的候选建路由
+  - 保存期间锁定会改变目标的控件：两个表单在 `adding` / `saving` 期间禁用模型输入、添加 / 删除 / 快捷路由按钮与 combobox（combobox 的 `disabled` 是完整契约：徽标移除按钮不可聚焦 / 不可点击、已打开的弹层立即关闭且选项拒绝选择，两层表单还会在 `update:enabledModels` 边界用 `adding` / `saving` 丢弃同一 tick 到达的更新）；发出的名称与模型列表在 `await` 前取快照（编辑表单未改动时用持久化列表的副本），payload 与保存后的资格复判都用这份快照，刷新列表不会改变本次判定
+  - 待定保存与待定路由都独占自己的弹框：桌面 Escape / 遮罩 / 关闭图标、移动端抽屉拖拽 / 遮罩 / Escape 在请求进行中一律不关闭（`finally` 后恢复）；失败落地时弹框、草稿与错误仍在，401 仍走 `handle401()`
+  - 保存失败（校验 / 4xx / 5xx / 网络）保留原表单、草稿与错误，不建路由；401 沿用既有 `handle401()` 边界
+  - 保存成功但路由失败：停留在路由确认弹框、保留已填名称，重试只重发路由请求，不再保存 provider
+  - 保存意图只属于该次尝试：取消、校验失败、保存失败、之后的普通保存与同一 tick 的连点都不会延续上一次意图；就地确认期间按 Escape 等价于取消
+  - 新建时名称为空或重名不触发任何路由请求，由常规字段校验 / 后端 409 给出可见错误（绝不通过草稿名猜测 provider 是否存在）
+  - 保存后继续的确认弹框与 provider 弹框平级（保存后先关表单再打开它），不依赖列表重新拉取或过滤结果；直接可建时仍由模型 tab 就地叠开，取消 / 成功后编辑草稿保持
 - 路由编辑支持 `systemone` pipeline（0016）：pipeline 选择器为 `chat` / `image` / `systemone` 三值，值集与后端 serde 名逐字对齐；`systemone` 路由只服务 `POST /v1/systemone`（表单内提示目标 provider 需声明 `apis.systemone`）。该 pipeline 下 `api_endpoint` 与 `session_sticky` **被禁用 / 清空**：endpoint 输入框不显示且切换时清空（创建 payload 在非 image 时省略该键，编辑 payload 在非 image 时发显式 `null` 以清除旧值）、`session_sticky` 选项置灰且当前若为它则回退 `sticky_failover`、两个会话参数（TTL / 容量）一并清空且永不下发；另有对象级 refine 拦截 `session_sticky` × `systemone`（与后端 `validate_routes` 等价）。路由列表的 pipeline 列按 i18n 标签展示三值，image 行仍拼 `· {api_endpoint}`
 
 ### Analytics
@@ -312,6 +324,7 @@ UI 本身无独立配置文件。构建时通过 Vite 环境变量注入 API bas
 
 ## 变更记录
 
+- [0018 模型快捷建路由：未保存 Provider 的「保存并继续」与保存后继续确认](changes/0018-model-quick-route-save-and-continue.md)
 - [0017 新建供应商弹框：全 tab 校验、错误定位与保存中的关闭守卫](changes/0017-provider-add-form-validation-and-dismissal.md)
 - [0016 Route 表单支持 `systemone` pipeline](changes/0016-route-systemone-pipeline.md)
 - [0015 systemone API 类型的前端支持](changes/0015-systemone-api-kind.md)

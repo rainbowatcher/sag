@@ -1,18 +1,14 @@
 <script setup lang="ts">
-import { GitBranch, Info, Loader2, Plus, RefreshCw, Trash2, Zap } from "@lucide/vue"
-import { computed, ref, watch } from "vue"
-import { toast } from "vue-sonner"
+import { GitBranch, Loader2, Plus, RefreshCw, Trash2, Zap } from "@lucide/vue"
+import { computed, nextTick, ref, watch } from "vue"
 import Combobox from "@/components/Combobox.vue"
+import QuickRouteDialog from "@/components/providers/QuickRouteDialog.vue"
 import { Button } from "@/components/ui/button"
-import { FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Item, ItemActions, ItemContent, ItemGroup, ItemTitle } from "@/components/ui/item"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { useResponsiveModal } from "@/composables/useResponsiveModal"
-import { t } from "@/lib/i18n"
-import { getErrorMessage } from "@/lib/utils"
-import { useRouteStore } from "@/stores/routes"
-import type { CreateRoutePayload } from "@/types/api"
+import { routeNeedsProviderSave } from "@/lib/quickRoute"
+import type { PersistedRouteProvider } from "@/lib/quickRoute"
 
 const UNLABELED = "—"
 
@@ -36,11 +32,19 @@ const props = withDefaults(
     upstreamModelsError: string
     modelTestStates?: Record<string, ModelTestState | undefined>
     disabled?: boolean
+    /**
+     * The **persisted** provider (saved name + saved `enabled_models`), or
+     * `null` while it is still a draft (Add form). Route eligibility is read
+     * from this — never from the mutable draft name or `store.providers`, which
+     * is fetched with a server-side `?apis=` filter.
+     */
+    persistedProvider?: PersistedRouteProvider | null
   }>(),
   {
     providerName: "",
     modelTestStates: undefined,
     disabled: false,
+    persistedProvider: null,
   },
 )
 
@@ -48,70 +52,51 @@ const emit = defineEmits<{
   "update:enabledModels": [value: string[]]
   fetchModels: []
   testModel: [model: string]
+  /** The user confirmed the pre-save prompt for `model` (one attempt). */
+  saveAndContinue: [model: string]
 }>()
 
-const routeStore = useRouteStore()
-
-// Quick Create Route confirmation: Dialog on desktop, bottom Drawer on mobile.
-const { Modal } = useResponsiveModal()
-
-// ── Quick Create Route Dialog ──────────────────────
+// ── Quick Create Route ─────────────────────────────
 const routeToCreate = ref<string | null>(null)
-const customRouteName = ref("")
-const creatingRoute = ref(false)
+// Model awaiting an explicit pre-save confirmation (inline prompt in this tab).
+const pendingSaveModel = ref<string | null>(null)
 
-const isRouteNameEmpty = computed(() => !customRouteName.value.trim())
-
-const isRouteExisting = computed(() => {
-  const name = customRouteName.value.trim()
-  if (!name) return false
-  return routeStore.routes.some((r) => r.model_name === name)
-})
-
-const canConfirmRoute = computed(() => {
-  return !isRouteNameEmpty.value && !isRouteExisting.value && !creatingRoute.value
-})
-
-function openCreateRoute(model: string) {
+/**
+ * Per-model entry: either open the route confirmation directly (the persisted
+ * provider can already serve this model) or ask for an explicit save first.
+ */
+function openRouteFlow(model: string) {
+  if (routeNeedsProviderSave(props.persistedProvider, model)) {
+    pendingSaveModel.value = model
+    void nextTick(() => document.getElementById("quick-route-save-confirm")?.focus())
+    return
+  }
   routeToCreate.value = model
-  customRouteName.value = props.providerName ? `${props.providerName}/${model}` : model
-  if (routeStore.routes.length === 0) {
-    void routeStore.fetchRoutes()
-  }
 }
 
-function onRouteCreateOpenChange(v: boolean) {
-  if (!v) routeToCreate.value = null
+/** Close the prompt *before* the parent runs validation, so its errors/focus
+ * land on visible controls instead of behind this scoped prompt. */
+function confirmSaveAndContinue() {
+  const model = pendingSaveModel.value
+  pendingSaveModel.value = null
+  // The row may have been removed (row delete or combobox edit) between showing
+  // the prompt and this click. An allowlist that ended up empty means
+  // "unrestricted" for the backend, not permission to route a candidate the
+  // user just deleted — so membership is re-checked here, not only on removal.
+  if (!model || !props.enabledModels.includes(model)) return
+  emit("saveAndContinue", model)
 }
 
-async function confirmCreateRoute() {
-  if (!props.providerName || !routeToCreate.value) return
-  const routeName = customRouteName.value.trim()
-  if (!routeName || isRouteExisting.value) return
-
-  creatingRoute.value = true
-  try {
-    const payload: CreateRoutePayload = {
-      model_name: routeName,
-      strategy: "sticky_failover",
-      targets: [
-        {
-          provider: props.providerName,
-          real_model: routeToCreate.value,
-          priority: 0,
-        },
-      ],
+// Keep the prompt in sync with the selected models: a vanished target cancels
+// the pending continuation (the save must never run for a removed model).
+watch(
+  () => props.enabledModels,
+  (models) => {
+    if (pendingSaveModel.value && !models.includes(pendingSaveModel.value)) {
+      pendingSaveModel.value = null
     }
-    await routeStore.createRoute(payload)
-    toast.success(t("routes.toast.created", { name: routeName }))
-    routeToCreate.value = null
-    await routeStore.fetchRoutes()
-  } catch (e: any) {
-    toast.error(getErrorMessage(e, t("routes.toast.createFailed")))
-  } finally {
-    creatingRoute.value = false
-  }
-}
+  },
+)
 
 // ── Internal state ─────────────────────────────────
 const customModel = ref("")
@@ -224,7 +209,7 @@ function removeModel(name: string) {
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                :disabled="modelTestStates[model]?.loading"
+                :disabled="disabled || modelTestStates[model]?.loading"
                 :class="
                   modelTestStates[model]?.data?.length
                     ? modelTestStates[model]!.data![0].success
@@ -260,7 +245,7 @@ function removeModel(name: string) {
             </TooltipContent>
           </Tooltip>
 
-          <Tooltip v-if="providerName">
+          <Tooltip>
             <TooltipTrigger as-child>
               <Button
                 type="button"
@@ -268,22 +253,78 @@ function removeModel(name: string) {
                 size="icon-sm"
                 :title="$t('providers.models.createRouteTitle')"
                 :aria-label="$t('providers.models.createRouteTitle')"
-                @click.stop="openCreateRoute(model)"
+                :disabled="disabled"
+                @click.stop="openRouteFlow(model)"
               >
                 <GitBranch class="h-3.5 w-3.5" />
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom" align="end" class="text-xs">
-              {{ $t("providers.models.createRouteHint", { provider: providerName, model }) }}
+              {{
+                providerName
+                  ? $t("providers.models.createRouteHint", { provider: providerName, model })
+                  : $t("providers.models.createRouteHintDraft", { model })
+              }}
             </TooltipContent>
           </Tooltip>
 
-          <Button type="button" variant="ghost" size="icon-sm" @click="removeModel(model)">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            :disabled="disabled"
+            @click="removeModel(model)"
+          >
             <Trash2 class="text-destructive h-3 w-3" />
           </Button>
         </ItemActions>
       </Item>
     </ItemGroup>
+
+    <!-- Scoped pre-save prompt: the route needs a persisted provider/target, so
+         the save happens only after this explicit confirmation ("save and
+         continue"), never as a side effect of clicking the route icon. -->
+    <div
+      v-if="pendingSaveModel"
+      role="alertdialog"
+      aria-labelledby="quick-route-save-title"
+      class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3"
+      @keydown.esc.stop.prevent="pendingSaveModel = null"
+    >
+      <p id="quick-route-save-title" class="text-sm font-medium">
+        {{ $t("providers.models.routeNeedsSaveTitle") }}
+      </p>
+      <p class="text-muted-foreground mt-1 text-xs break-words whitespace-normal">
+        {{
+          persistedProvider
+            ? $t("providers.models.routeNeedsSaveDesc", {
+                provider: persistedProvider.name,
+                model: pendingSaveModel,
+              })
+            : $t("providers.models.routeNeedsSaveDescUnsaved", { model: pendingSaveModel })
+        }}
+      </p>
+      <div class="mt-2 flex justify-end gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          :disabled="disabled"
+          @click="pendingSaveModel = null"
+        >
+          {{ $t("common.cancel") }}
+        </Button>
+        <Button
+          id="quick-route-save-confirm"
+          type="button"
+          size="sm"
+          :disabled="disabled"
+          @click="confirmSaveAndContinue"
+        >
+          {{ $t("providers.models.saveAndContinue") }}
+        </Button>
+      </div>
+    </div>
 
     <!-- Multi-select model combobox -->
     <div class="min-w-0">
@@ -294,6 +335,7 @@ function removeModel(name: string) {
         :search-placeholder="$t('providers.models.searchPlaceholder')"
         :empty-text="$t('providers.models.emptyText')"
         :loading="upstreamModelsLoading"
+        :disabled="disabled"
         multiple
         @open="onComboboxOpen"
         @update:model-value="(v) => emit('update:enabledModels', v as string[])"
@@ -313,7 +355,7 @@ function removeModel(name: string) {
         type="button"
         variant="outline"
         size="sm"
-        :disabled="!customModel.trim()"
+        :disabled="disabled || !customModel.trim()"
         @click="addCustomModel"
       >
         <Plus class="h-3.5 w-3.5" />
@@ -344,68 +386,15 @@ function removeModel(name: string) {
     </div>
 
     <!-- ── Quick Create Route Confirmation Dialog / Drawer ──── -->
-    <component
-      :is="Modal.Root"
+    <QuickRouteDialog
       :open="routeToCreate !== null"
-      @update:open="onRouteCreateOpenChange"
-    >
-      <component :is="Modal.Content" class="sm:max-w-md">
-        <component :is="Modal.Header">
-          <component :is="Modal.Title" class="flex items-center gap-1.5">
-            {{ $t("providers.models.createRouteDialogTitle") }}
-            <Tooltip>
-              <TooltipTrigger as-child>
-                <Info class="text-muted-foreground h-3.5 w-3.5 cursor-help" />
-              </TooltipTrigger>
-              <TooltipContent side="top" class="max-w-xs font-normal break-words whitespace-normal">
-                {{ $t("providers.models.createRouteDescLead")
-                }}<span class="text-foreground font-mono font-medium"
-                  >{{ providerName }}/{{ routeToCreate }}</span
-                >{{ $t("providers.models.createRouteDescTail") }}
-              </TooltipContent>
-            </Tooltip>
-          </component>
-          <!-- Visually hidden, keeps the dialog description for assistive tech. -->
-          <component :is="Modal.Description" class="sr-only">
-            {{ $t("providers.models.createRouteDescLead") }}{{ providerName }}/{{ routeToCreate
-            }}{{ $t("providers.models.createRouteDescTail") }}
-          </component>
-        </component>
-
-        <div class="space-y-2 px-4 py-2 sm:px-0">
-          <div class="flex items-center justify-between gap-4">
-            <FieldLabel for="quick-route-name" class="shrink-0">{{
-              $t("providers.models.routeNameLabel")
-            }}</FieldLabel>
-            <Input
-              id="quick-route-name"
-              :model-value="customRouteName"
-              :placeholder="$t('providers.models.routeNamePlaceholder')"
-              class="w-full max-w-56 min-w-0 font-mono text-sm"
-              @input="customRouteName = ($event.target as HTMLInputElement).value"
-              @keydown.enter.prevent="canConfirmRoute && confirmCreateRoute()"
-            />
-          </div>
-          <p v-if="isRouteExisting" class="text-destructive text-xs">
-            {{ $t("providers.models.routeExists", { name: customRouteName.trim() }) }}
-          </p>
-        </div>
-
-        <component :is="Modal.Footer">
-          <Button
-            variant="outline"
-            size="sm"
-            :disabled="creatingRoute"
-            @click="routeToCreate = null"
-          >
-            {{ $t("common.cancel") }}
-          </Button>
-          <Button size="sm" :disabled="!canConfirmRoute" @click="confirmCreateRoute">
-            <Loader2 v-if="creatingRoute" class="h-3 w-3 animate-spin" />
-            {{ creatingRoute ? $t("providers.models.creating") : $t("common.confirm") }}
-          </Button>
-        </component>
-      </component>
-    </component>
+      :provider-name="providerName"
+      :model="routeToCreate ?? ''"
+      @update:open="
+        (v) => {
+          if (!v) routeToCreate = null
+        }
+      "
+    />
   </div>
 </template>

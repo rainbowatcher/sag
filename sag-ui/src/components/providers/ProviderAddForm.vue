@@ -36,6 +36,8 @@ import { useProviderProbe } from "@/composables/useProviderProbe"
 import { toChatIrFallback } from "@/lib/apis-catalog"
 import { t } from "@/lib/i18n"
 import { isValidTimeoutSecs, timeoutSecsValue } from "@/lib/provider-timeout"
+import { routeNeedsProviderSave } from "@/lib/quickRoute"
+import type { QuickRouteTarget } from "@/lib/quickRoute"
 import { getErrorMessage } from "@/lib/utils"
 import { useProviderStore } from "@/stores/providers"
 import type { ApiConfig, ApiKind, ProxyMode } from "@/types/api"
@@ -63,10 +65,24 @@ defineProps<{
 const emit = defineEmits<{
   close: []
   created: []
+  /** Provider saved *and* the quick-route continuation was confirmed. */
+  continueRoute: [target: QuickRouteTarget]
 }>()
 
 const adding = ref(false)
 const apiError = ref("")
+
+// ── Quick-route continuation intent ─────────────────────────────────
+// Set only by "save and continue", owned by exactly one submit attempt and
+// consumed on success; validation/API failures clear it so a later plain save
+// never continues a stale route intent.
+const routeIntent = ref<string | null>(null)
+
+function takeRouteIntent(): string | null {
+  const model = routeIntent.value
+  routeIntent.value = null
+  return model
+}
 
 // ── Tabs ─────────────────────────────────────────────────────
 // The active tab is controlled so a validation failure can route the user to
@@ -219,9 +235,20 @@ const form = useForm({
   },
   // `name` is the only TanStack-validated field: when it fails the form never
   // reaches `onSubmit`, so the reveal has to happen from this hook.
-  onSubmitInvalid: () => revealAndFocus("basic", focusName),
+  onSubmitInvalid: () => {
+    routeIntent.value = null
+    return revealAndFocus("basic", focusName)
+  },
   onSubmit: async ({ value }) => {
+    const routeModel = takeRouteIntent()
     apiError.value = ""
+
+    // Immutable snapshot of this attempt's payload. The model list stays
+    // interactive until `adding` lands (and the parent may refetch lists after
+    // the request), so eligibility is judged on exactly the bytes sent — never
+    // on a draft read back after the await.
+    const savedName = value.name
+    const savedModels = [...enabledModels.value]
 
     // `timeout_secs` 是可选字段（留空 = 继承默认值），填了就必须满足后端契约：
     // `u64` 且 > 0（`sag-config` 的 "must be greater than 0"）。判据与每个 API
@@ -281,12 +308,12 @@ const form = useForm({
 
     try {
       await store.addProvider({
-        name: value.name,
+        name: savedName,
         api_keys: validKeys,
         key_strategy: keyStrategy.value,
         apis: apis.value as Record<ApiKind, ApiConfig>,
         ...(fallbackKind ? { fallback: fallbackKind } : {}),
-        enabled_models: enabledModels.value,
+        enabled_models: savedModels,
         headers: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : undefined,
         role_mappings: Object.keys(parsedRoleMappings).length > 0 ? parsedRoleMappings : undefined,
         body_overrides: Object.keys(parsedOverrides).length > 0 ? parsedOverrides : undefined,
@@ -294,6 +321,19 @@ const form = useForm({
         timeout_secs: timeoutSecsValue(value.timeout_secs),
         proxy_mode: proxyMode.value,
       })
+
+      // Continue only for the just-persisted target. The saved name (not the
+      // draft) and the model list actually sent decide eligibility, and the
+      // model must still be in that sent list: an empty list is "unrestricted"
+      // for the backend, not permission to route a target the user removed.
+      if (
+        routeModel &&
+        savedModels.includes(routeModel) &&
+        !routeNeedsProviderSave({ name: savedName, enabledModels: savedModels }, routeModel)
+      ) {
+        emit("continueRoute", { provider: savedName, model: routeModel })
+        return
+      }
 
       emit("created")
     } catch (e: any) {
@@ -307,8 +347,7 @@ function isInvalid(field: any): boolean {
   return field.state.meta.isTouched && field.state.meta.errors.length > 0
 }
 
-async function handleSubmit(event: Event) {
-  event.preventDefault()
+async function submitForm() {
   // Guard duplicate submits (Enter twice, click + Enter): one POST per attempt.
   if (adding.value) return
   apiError.value = ""
@@ -319,7 +358,33 @@ async function handleSubmit(event: Event) {
     if (!apiError.value) toast.error(getErrorMessage(e))
   } finally {
     adding.value = false
+    // A submit attempt never leaves its intent behind, whatever happened.
+    routeIntent.value = null
   }
+}
+
+async function handleSubmit(event: Event) {
+  event.preventDefault()
+  await submitForm()
+}
+
+/** Explicit "save and continue": one submit attempt carrying the route intent. */
+function onSaveAndContinue(model: string) {
+  // Stale-model guard: the prompt's target must still be a selected model.
+  if (adding.value || !enabledModels.value.includes(model)) return
+  routeIntent.value = model
+  void submitForm()
+}
+
+/**
+ * Parent-side lock for the model list while a save is pending. The child's
+ * `disabled` prop only lands on the next render, so a badge/option activation
+ * in the same tick as the save start would still reach this boundary; the
+ * authoritative `adding` flag drops it (payload snapshots stay untouched).
+ */
+function onEnabledModelsUpdate(next: string[]) {
+  if (adding.value) return
+  enabledModels.value = next
 }
 </script>
 
@@ -457,10 +522,13 @@ async function handleSubmit(event: Event) {
                   :provider-name="form.state.values.name"
                   :protocol-sections="protocolSections"
                   :probe-api="probeApi"
+                  :disabled="adding"
                   v-model:probe-kind="probeKind"
-                  v-model:enabled-models="enabledModels"
+                  :enabled-models="enabledModels"
+                  @update:enabled-models="onEnabledModelsUpdate"
                   @fetch-models="onFetchModels"
                   @test-model="onTestModel"
+                  @save-and-continue="onSaveAndContinue"
                 />
               </div>
             </TabsContent>

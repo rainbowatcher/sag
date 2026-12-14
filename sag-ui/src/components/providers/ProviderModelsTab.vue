@@ -9,6 +9,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { t } from "@/lib/i18n"
+import type { PersistedRouteProvider } from "@/lib/quickRoute"
 import { useProviderStore } from "@/stores/providers"
 import type { ApiConfig, ApiKind } from "@/types/api"
 
@@ -18,6 +19,10 @@ defineProps<{
   probeApi: ApiConfig | null
   probeKind: ApiKind | null
   enabledModels: string[]
+  /** Persisted provider slice for the quick-route save gate (`null` = draft). */
+  persistedProvider?: PersistedRouteProvider | null
+  /** A provider save is pending: model entry / removal / route entry are locked. */
+  disabled?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -25,6 +30,7 @@ const emit = defineEmits<{
   "update:enabledModels": [value: string[]]
   fetchModels: []
   testModel: [model: string]
+  saveAndContinue: [model: string]
 }>()
 
 const store = useProviderStore()
@@ -68,8 +74,11 @@ const apiKindLabels = computed<Record<ApiKind, string>>(() => ({
     :upstream-models-loading="store.upstreamModelsLoading"
     :upstream-models-error="store.upstreamModelsError"
     :model-test-states="store.testModelState.states"
+    :persisted-provider="persistedProvider ?? null"
+    :disabled="disabled ?? false"
     @update:enabled-models="emit('update:enabledModels', $event)"
     @fetch-models="emit('fetchModels')"
     @test-model="(m) => emit('testModel', m)"
+    @save-and-continue="(m) => emit('saveAndContinue', m)"
   />
 </template>

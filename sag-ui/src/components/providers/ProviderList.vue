@@ -5,6 +5,7 @@ import { computed, h, onMounted, ref, watch } from "vue"
 import { toast } from "vue-sonner"
 import ProviderAddForm from "@/components/providers/ProviderAddForm.vue"
 import ProviderEditForm from "@/components/providers/ProviderEditForm.vue"
+import QuickRouteDialog from "@/components/providers/QuickRouteDialog.vue"
 import RefreshButton from "@/components/RefreshButton.vue"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -29,6 +30,7 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { useResponsiveModal } from "@/composables/useResponsiveModal"
 import { t } from "@/lib/i18n"
+import type { QuickRouteTarget } from "@/lib/quickRoute"
 import { getErrorMessage } from "@/lib/utils"
 import { useCircuitBreakerStore } from "@/stores/circuitBreaker"
 import { useProviderStore } from "@/stores/providers"
@@ -143,6 +145,24 @@ function onEditClose() {
 async function onUpdated() {
   editingProvider.value = null
   await fetchProviders()
+}
+
+// ── Quick-route continuation (post-save) ─────────────────────────
+// The route confirmation is owned by this page (a sibling of the provider
+// modals, which close as usual), so it survives the provider form's unmount
+// and does not depend on the refetched/filtered provider list.
+const routeTarget = ref<QuickRouteTarget | null>(null)
+
+function onAddContinueRoute(target: QuickRouteTarget) {
+  showAdd.value = false
+  routeTarget.value = target
+  void fetchProviders()
+}
+
+function onEditContinueRoute(target: QuickRouteTarget) {
+  editingProvider.value = null
+  routeTarget.value = target
+  void fetchProviders()
 }
 
 // ── Copy flow ─────────────────────────────────────────────────────
@@ -498,7 +518,13 @@ const table = useVueTable({
     </div>
 
     <!-- ── Add Drawer / Dialog ───────────────────────────────────── -->
-    <ProviderAddForm v-if="showAdd" :open="showAdd" @close="showAdd = false" @created="onCreated" />
+    <ProviderAddForm
+      v-if="showAdd"
+      :open="showAdd"
+      @close="showAdd = false"
+      @created="onCreated"
+      @continue-route="onAddContinueRoute"
+    />
 
     <!-- ── Loading ───────────────────────────────────────────────── -->
     <div
@@ -648,6 +674,19 @@ const table = useVueTable({
       :provider="editingProvider"
       @close="onEditClose"
       @updated="onUpdated"
+      @continue-route="onEditContinueRoute"
+    />
+
+    <!-- ── Quick Create Route (post-save continuation) ───────────── -->
+    <QuickRouteDialog
+      :open="routeTarget !== null"
+      :provider-name="routeTarget?.provider ?? ''"
+      :model="routeTarget?.model ?? ''"
+      @update:open="
+        (v) => {
+          if (!v) routeTarget = null
+        }
+      "
     />
   </div>
 </template>

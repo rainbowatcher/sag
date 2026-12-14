@@ -94,6 +94,10 @@ const triggerLabel = computed(() => {
 
 // ── Selection handler ────────────────────────────────────────────
 function handleSelect(currentValue: string) {
+  // `disabled` is a real contract, not just a trigger attribute: a popover left
+  // open when the caller disabled the combobox (or an activation in the same
+  // tick as that state change) must not emit a selection.
+  if (props.disabled) return
   if (props.multiple) {
     const current = selectedValues.value
     if (current.includes(currentValue)) {
@@ -114,7 +118,7 @@ function handleSelect(currentValue: string) {
 
 // ── Remove a selected item (from badge) ─────────────────────────
 function removeItem(value: string) {
-  if (!props.multiple) return
+  if (!props.multiple || props.disabled) return
   const current = selectedValues.value
   emit(
     "update:modelValue",
@@ -211,6 +215,18 @@ watch(open, (isOpen) => {
   }
 })
 
+// A disabled combobox must not keep an interactive popover: the trigger's
+// `disabled` attribute removes mouse hits but leaves an already-open option
+// list usable from the keyboard. Close it when the caller disables us.
+watch(
+  () => props.disabled,
+  (disabled) => {
+    if (disabled) {
+      open.value = false
+    }
+  },
+)
+
 // The badge container sits behind a `v-if`, so it appears/disappears as the
 // selection changes. Attach the observer whenever it shows up (covering the
 // initial-mount case too) and detach when it goes away, so width changes always
@@ -268,7 +284,8 @@ onUnmounted(() => {
             {{ options.find((o) => o.value === value)?.label ?? value }}
             <button
               type="button"
-              class="ml-0.5 inline-flex cursor-pointer items-center rounded-full p-0 text-current/60 hover:text-current"
+              :disabled="disabled"
+              class="ml-0.5 inline-flex cursor-pointer items-center rounded-full p-0 text-current/60 hover:text-current disabled:pointer-events-none disabled:opacity-50"
               @click.stop="removeItem(value)"
               :aria-label="$t('common.removeItem', { value })"
             >

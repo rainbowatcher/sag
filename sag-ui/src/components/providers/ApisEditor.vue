@@ -38,9 +38,9 @@ const props = defineProps<{
    * Render the three timeout drafts as `type=text` (+ `inputmode=numeric`).
    * A `type=number` input exposes `""` for in-progress malformed text (`1e`),
    * so collapsing the advanced block would silently turn that draft into
-   * "unset" and let it be submitted as omitted. The add form opts in to keep
-   * the raw text lossless; the edit form keeps `type=number` (workflow
-   * unchanged).
+   * "unset" and let it be submitted as omitted. Both provider forms opt in to
+   * keep the raw text lossless; the numeric projection in `apis-catalog.ts`
+   * still turns valid text such as `1e3` into `1000`.
    */
   rawTimeoutInputs?: boolean
 }>()

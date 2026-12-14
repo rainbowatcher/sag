@@ -215,6 +215,13 @@ export const zh: Record<keyof typeof en, string> = {
   "providers.models.clickToTest": "点击测试",
   "providers.models.createRouteTitle": "创建路由",
   "providers.models.createRouteHint": "创建路由 {provider}/{model}",
+  "providers.models.createRouteHintDraft": "为 {model} 创建路由（需先保存 Provider）",
+  "providers.models.routeNeedsSaveTitle": "需先保存 Provider",
+  "providers.models.routeNeedsSaveDesc":
+    "路由目标 {provider}/{model} 尚未包含在已保存的模型列表中。请先保存；保存成功后才会继续打开路由确认。",
+  "providers.models.routeNeedsSaveDescUnsaved":
+    "Provider 尚未保存。保存成功后会继续打开「{model}」的路由确认。",
+  "providers.models.saveAndContinue": "保存并继续",
   "providers.models.selectPlaceholder": "选择模型...",
   "providers.models.searchPlaceholder": "搜索模型...",
   "providers.models.emptyText": "未找到模型。请点击刷新模型。",

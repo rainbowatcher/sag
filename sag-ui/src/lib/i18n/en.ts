@@ -228,6 +228,13 @@ export const en = {
   "providers.models.clickToTest": "Click to test",
   "providers.models.createRouteTitle": "Create route",
   "providers.models.createRouteHint": "Create route {provider}/{model}",
+  "providers.models.createRouteHintDraft": "Create route for {model} (the provider is saved first)",
+  "providers.models.routeNeedsSaveTitle": "Save the provider first",
+  "providers.models.routeNeedsSaveDesc":
+    "Route target {provider}/{model} is not in the provider's saved model list yet. Save it first; the route confirmation continues after the save succeeds.",
+  "providers.models.routeNeedsSaveDescUnsaved":
+    "This provider is not saved yet. After a successful save the route confirmation for {model} continues.",
+  "providers.models.saveAndContinue": "Save and continue",
   "providers.models.selectPlaceholder": "Select models...",
   "providers.models.searchPlaceholder": "Search models...",
   "providers.models.emptyText": "No models found. Click Refresh Models.",
