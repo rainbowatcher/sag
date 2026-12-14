@@ -118,7 +118,7 @@
 | Rust 二进制 | `cargo run` 的 debug 实例 | `./target/release/sag`（事先 `just build-test`） |
 | 前端 | Vite dev server 独立 HMR | emit 后的产物通过 `rust-embed` 嵌入二进制（`--features embed-ui`） |
 | 默认端口 | 37210（读 `gateway.toml`） | 37211（读 `gateway.test.toml`） |
-| 状态目录 | `.dev/xdg/{config,data,state}` | `.test-env/{pid,lock,build-info.json,guard,stderr.log}` + `.test-env/xdg/` |
+| 状态目录 | `.dev/xdg/{config,data,state}` | `.test-env/{pid,lock,build-info.json,guard,stderr.log}` + `.test-env/xdg/`（`pid` 一行裸数字，身份在 `lock` 的单行 JSON 记录里） |
 | 日志（仅非 TTY） | `.dev/xdg/state/sag/logs/sag.log.YYYY-MM-DD`（`XDG_STATE_HOME` → `.dev/xdg/state`，每日滚动，tracing-appender 写入；`just dev` 的 stdout 走管道故为非 TTY，dev.py 捕获该管道并以 `[BE]` 标签回显；TTY 下直接 `just run` 只输出终端、不写文件） | `.test-env/xdg/state/sag/logs/sag.log.YYYY-MM-DD`（每日滚动，grep 友好；stdout 重定向到 DEVNULL，**stderr 捕获到 `.test-env/stderr.log`**） |
 | 配置 | `gateway.toml`；fallback 为 `.dev/xdg/config/sag/gateway.toml`（`XDG_CONFIG_HOME` → `.dev/xdg/config`） | `gateway.test.toml`（从 `gateway.test.example.toml` 复制） |
 | SQLite | `.dev/xdg/data/sag/analytics.db`（`XDG_DATA_HOME` → `.dev/xdg/data`） | `.test-env/xdg/data/sag/analytics-test.db` |
@@ -128,10 +128,10 @@
 
 ```bash
 just build-test                # 一次性：pnpm build UI → cargo --features embed-ui
-just test-env start            # 后台拉起，写入 .test-env/{pid,lock,build-info.json}
-just test-env status           # 查看 pid / 启动时间 / uptime / binary mtime / config mtime / log tail
+just test-env start            # 后台拉起，写入 .test-env/{pid,lock,build-info.json}（见「身份记录」）
+just test-env status           # 查看 pid / 记录的身份 / 启动时间 / uptime / binary mtime / config mtime / log tail
 just test-env restart          # 优雅重启：SIGTERM → 等旧进程真正退出（无 deadline、不 SIGKILL）→ start
-just test-env stop             # SIGTERM → 5s grace → SIGKILL（应急路径，会截断在途响应）
+just test-env stop             # SIGTERM → 5s grace → SIGKILL（应急路径，会截断在途响应；SIGKILL 后有界确认退出）
 ```
 
 ### 默认子命令：status（不是 start）
@@ -167,10 +167,12 @@ SAG 遵循 XDG 标准（`sag-core/src/paths.rs` 是唯一解析点）：配置 �
 
 - **工作面是 `just test-env <subcommand>`**，所有子命令与 `--binary` / `--config` 参数透传给 `python3 scripts/test-env.py`。
 - **start 的 fail-fast 路径**：缺 `./target/release/sag` → exit 1 + `[ERR] binary not found ... did you run \`just build-test\`?` ；缺 `gateway.test.toml` → exit 1 + `[ERR] config not found`。Agent 拿到 exit code 后追查即可，无须自己预先验证。
-- **状态迁移自串行化**：`start` / `stop` / `restart` 的每次状态迁移都在 `.test-env/guard` 上取短 `flock`（`start` 的占用与发布也在锁内），agent 无须自己加锁。`lock` 标记同时携带该次发布的令牌（UUID）= launcher generation：清理与发布按它判定（没有 `lock` 的遗留 PID-only 状态在 pid 指针仍指向被观察进程时照常释放），等待与信号按 OS 进程身份（`/proc` start-time，macOS / BSD 用 `ps` 的 `lstart`）判定。身份探针**来源钉死**、三态（匹配 / 确认退出 / 未知）：未知绝不当成"已退出"——drain 等待重试，连续失败约 5s 后 `restart` 以可操作错误放弃并保留状态（不发信号、不启动替代实例），`stop` 升级前复核失败以 **exit 1** 退出并保留进程与状态。`ps` 无输出且状态为正常的 0/1 时还需 `kill(pid, 0)` 的 `ESRCH` 才确认缺席（成功 / EPERM 为未知），`ps` 被信号杀死（负返回码）或带诊断输出一律为未知；该 `kill(pid, 0)` 只作佐证，不作身份、不授权发信号。
+- **状态迁移自串行化**：`start` / `stop` / `restart` 的每次状态迁移都在 `.test-env/guard` 上取短 `flock`（`start` 的占用与发布也在锁内），agent 无须自己加锁。`lock` 的首行是 claim 记录（`{"v":2,"generation":…,"pid":null}`），发布后原子替换为完整记录：generation + pid + `source` + `token` 绑在同一个单行 JSON 里，**generation 仍判清理与发布，OS 身份仍判等待与信号**。四个子命令动作前先分类（absent / ours / gone / legacy / unpublished / dangling / unknown / invalid），只有"完整记录 + 指针一致 + token 匹配"才发信号。探针**来源钉死**、三态（匹配 / 确认退出 / 未知）：未知绝不当成"已退出"——drain 等待重试，连续失败约 5s 后 `restart` 以可操作错误放弃并保留状态（不发信号、不启动替代实例），`stop` 升级前复核失败以 **exit 1** 退出并保留进程与状态。缺席确认只有两种合法组合：`/proc` ENOENT **且** procfs 仍可信（`self/stat` 可读）**且** `kill(pid, 0)` 返回 `ESRCH`；或 `ps` 无输出 + 正常状态 0/1 + 同一 `ESRCH`（成功 / EPERM 为未知，`ps` 被信号杀死或带诊断输出一律为未知）。`kill(pid, 0)` 只作佐证，不作身份、不授权发信号。proc token 形如 `proc-starttime:boot:<boot_id>:<ticks>`（唯一来源 `/proc/sys/kernel/random/boot_id`，**不设 `btime` 等回退** —— 换来源等于换方案，`boot_id` 暂时读不到会被误读成"已退出"）：start-time 只是"自本次启动起的 tick"，不带 boot 标签就无法区分重启后的同 pid 同 tick，因此跨 boot 的记录必然 token 不匹配 ⇒ 视为已退出（不发信号）；读不到 boot_id 则不产生 token（unknown，状态保留，恢复后可继续）；两段式旧 token 与 `btime:` token 一律拒绝（fail closed）。
+- **身份记录与 fail-closed**：`.test-env/pid` 永远是一行裸数字（`kill $(cat .test-env/pid)` 照旧可用），身份只在 `lock` 里。**只有数字、没有身份记录的遗留状态**在进程存活时一律拒绝（不采纳、不发信号、不清理，exit 1 并提示 `ps -o pid,lstart,stat,command -p <pid>` 人工核实），只有确认退出 / 僵尸才释放 —— 升级前启动的旧实例若还在跑，需要手动 `kill` 后再让启动器清理。`claim` 记录（无身份）**不能**当作"没 spawn 过"直接清理：带指针的 `claim`（`unconfirmed`）只验证该 pid 是否真的不在（存活 / 未知一律 exit 1 保态），不带指针的 `claim`（`unpublished`，指针写入失败如 ENOSPC 或 launcher 提前退出）同样 fail closed 保态，需 `ps -ef | grep test_env_exec` 人工核实后手工删 `.test-env/{lock,pid,build-info.json}`（**本次失败已确认回收**时启动器会自己就地清理）。完整记录缺指针 / 指针与记录不一致 / 记录不可解析一律 exit 1 不动。`stop` 的 SIGKILL 之后要经 2s 有界确认看到进程真正退出才释放，超时或未知一律非零退出并保态。
+- **发布顺序（不要绕过 launcher 手工起实例）**：`start` 先 spawn `scripts/test_env_exec.py`（exec shim），它阻塞在 pipe 上等 ready 字节；launcher 在它尚未 exec 时捕获身份、写裸数字指针与完整记录、写 build-info，**最后**才发字节让 shim 在同 pid 上 exec `sag`。所以"发布成功前绝不执行"、"launcher 中途死亡时 shim 读到 EOF 即退出、不留未跟踪网关"、"发布失败必须先确认回收 shim，确认不到则保态并非零退出"成立。**ready 字节是不可逆提交点**：提交之后（包括 stdout 已关闭时 `log` 的 `flush` 抛 `BrokenPipeError`）任何错误都不会回收网关、不会清状态；真实的断管会被 `log_quiet` 识别（重新 `flush` 仍失败）并把 stdout `dup2` 到 `/dev/null`，避免解释器退出时的再次 flush 让成功的 `start` / `stop` / `restart` 变成 **exit 120**（只在真实断管时重定向，不动别人的 stdout）。指针在捕获身份**之前**就已写入，所以"发布失败且无法确认回收"留下的可能是 `claim + 裸数字指针`（下次命令只验证该 pid 是否真的不在，存活 / 未知一律 exit 1 保态，绝不凭裸 pid 发信号），也可能是 `claim` **无指针**（指针写入失败如 ENOSPC，或 launcher 在写指针前退出）——后者无法证明"没 spawn 过"，同样 fail closed 保态，提示 `ps -ef | grep test_env_exec` 人工核实后再手工删 `.test-env/{lock,pid,build-info.json}`；只有本次失败**已确认回收**时才就地清理。确认缺席（僵尸 / 不存在）后才释放。
 - **`stop` 与 `restart` 的停止语义不同**：`restart` 只发 SIGTERM 且**无 deadline、永不 SIGKILL**，一直等旧进程真正退出（在途模型流可能跑几分钟），随后才 start；要强制结束在途响应只能用 `stop`（5s SIGTERM → SIGKILL）或 `kill -9`。网关自身没有 drain 超时，所以 `restart` 在遇到永不结束的请求时会一直等 —— 这是设计，不是挂死。
 - **并发契约**：`guard` 的 `flock` 不跨 drain 等待，所以 `restart` 等的时候 `stop` 仍能对同一个 PID 发信号；若另一个 `start` / `restart` 在此期间替换了实例，被取代的 `restart` 以 exit 1 退出且**不动**新手实例（check `just test-env status`）。PID 在等待期间被无关进程复用视为"旧进程已退出"：不跟随、不再发信号，`restart` 继续。
-- **PID 文件是 canonical pointer**：status 路径先看 `.test-env/pid`，再 best-effort 读 `build-info.json`（缺失时打 `(build-info.json unavailable — partial state)` 而不是硬退）。无状态目录 → exit 1 + `[ERR] no test-env state`，agent 可作为运行探针使用。
+- **PID 文件是 canonical pointer**：status 路径先看 `.test-env/pid`（一行裸数字），再读 `lock` 记录验证身份、best-effort 读 `build-info.json`（缺失时打 `(build-info.json unavailable — partial state)` 而不是硬退）。status 会额外打印 `Identity: <token>  (<source>)`（遗留状态打印 `(not recorded …)`），状态字符串区分 `alive (identity verified)` / `DEAD (recorded identity confirms it exited)` / `alive, but no recorded identity` / `nothing running (publication never completed)` / `unknown (...)`。无状态 → exit 1 + `[ERR] no test-env state`；状态非法 / 完整记录缺指针 → exit 1 + 提示手工检查。agent 可作为运行探针使用。
 - **日志路径**：`.test-env/xdg/state/sag/logs/sag.log.YYYY-MM-DD` 每日滚动（tracing-appender 管理；test-env 向子进程注入 `XDG_STATE_HOME=$PROJECT/.test-env/xdg/state`）；SAG 进程不会自己重开该文件，reader agent 可放心 `tail -f` 或 `grep`。非 tracing 的 stderr（panic、`Error:`）落到 `.test-env/stderr.log`，排查静默失败时优先看它。
 - **隐式前置依赖**：改 `sag-ui/**.{ts,vue}` 之后必须重跑 `just build-test`，不然 `./target/release/sag` 仍是上一版 UI；改 `gateway.test.toml` 不需重建二进制（文件级 notify 热重载）。
 

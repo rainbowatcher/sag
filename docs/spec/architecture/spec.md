@@ -58,23 +58,56 @@ flowchart TD
 
 **Trade-off**：不设超时意味着"重启可能无限期等待"，但这正是需求的语义；把截止时间交给 supervisor 与显式 `stop`，网关不替用户决定截断点。否决的方案：给 serve 套 `tokio::time::timeout` 后强制结束（会截断正在写的响应，且让"连接正常结束再重启"不成立）；把 draining 状态放进 `AppState`（把关闭信号耦进 `sag-state`，且 `AppState` 会被 router 持有，仍然是同一个循环）。
 
-### test-env：两个独立作用域（OS 身份 / launcher generation）+ 短锁
+### test-env：发布期持久化身份 + exec 握手 + 三态分类
 
-`scripts/test-env.py` 的 `stop` 与 `restart` 是两种不同策略，不是同一个函数的两个参数，并且刻意把两类"同一个"拆开：
+`scripts/test-env.py` 的 `stop` / `restart` / `start` / `status` 都在**动作之前**先对 `.test-env` 做一次分类（`_classify_state`），因为 pid 数字本身不可信：网关退出后内核会把同一个号发给无关进程。
 
-| 作用域 | 载体 | 决定什么 |
+**产物分工**：
+
+| 产物 | 内容 | 作用 |
 |---|---|---|
-| OS 进程身份 | `ProcessIdentity(pid, token, source)`：`token` 来自 `/proc/<pid>/stat` 的 start-time（field 22），无 procfs 时来自 `ps -o stat= -o lstart=`；`source` 在观察开始时**钉死**，之后只用它（不做来源切换，也没有 `kill(pid, 0)` 存在性兜底）。探针三态：匹配 / 确认已退出（`/proc` ENOENT、僵尸 state `Z`、`ps` 无输出且状态为 0/1 **且** `kill(pid, 0)` 返回 `ESRCH`）/ **未知**（读失败、`ps` 起不来、`ps` 被信号杀死（负返回码）、状态 0/1 但 `kill(pid, 0)` 成功或 EPERM、其他状态、带诊断输出、无法解析 ⇒ `ProbeUnavailable`）。`kill(pid, 0)` 只在这一步佐证缺席，绝不当作身份令牌或发信号授权 | 等待（`_wait_for_exit`）、发信号（`_send_signal`）与 SIGKILL 升级。PID 被无关进程复用 ⇒ 视为"我们的进程已退出"，绝不跟随、绝不向复用者发信号。**未知绝不当成已退出**：等待重试（连续失败 `PROBE_ERROR_LIMIT` 后无界等待放弃），信号前复核失败则 fail closed（不发信号、不清理、不启动） |
-| launcher generation | `_state_generation()` = 既有 `lock` 标记的内容：`_acquire_lock` 每次占用实例时写入一枚新 UUID（发布令牌）。刻意不用 pid 文件的 inode / mtime —— inode 会被回收，"每次发布都是新 inode"不成立 | 清理（`_release_if_ours`）与发布（`_start_locked`）。generation 变了 ⇒ 状态已被并发操作重新发布，不删、不覆盖；锁标记消失 ⇒ 已被释放 |
+| `.test-env/pid` | 一行裸数字 | canonical pointer；刻意**不含身份** —— `kill $(cat .test-env/pid)`、旧脚本与人工排查都依赖它，而"只有数字"的状态永不被采纳 |
+| `.test-env/lock` | 单行 JSON：`{"v":2,"generation":"<uuid>","pid":<int>\|null,"source":"proc"\|"ps","token":"<token>"}` | claim（`pid:null`，spawn 前）→ 完整记录（捕获身份后原子替换）；generation 仍是所有权判定 |
+| `.test-env/guard` | 空文件（稳定 inode） | 短 `flock` |
 
-- **为什么必须分开**：只用 OS 身份判所有权，会把"旧进程退出 + PID 被无关进程复用（状态没人改）"误判成"新实例接管"，从而让正常重启放弃；只用 generation 判存活，则 PID 复用时会把陌生进程当成自己的实例继续等待/发信号。两者混用正是要避免的。
-- **遗留回退**：早期 `lock` 没有令牌（空文件），或状态里根本没有 `lock`（PID-only）。此时没有 generation 可比，`_state_is_ours` 退化为「尚无更新发布 + pid 指针一致」，无法区分"旧进程退出"与"新 launcher 复用了同一 pid"；该回退只在遗留状态上生效。`_release_if_ours` 以 `_state_is_ours` 为唯一所有权判定，所以这类 PID-only 状态在 pid 指针仍指向被观察进程时照样被释放（否则 `stop` 会终止网关却留下规范指针）。
-- `pid_running` = token 可读（僵尸 state `Z` ⇒ 已退出，容器里未 reap 的尸体不阻塞重启）；`PROC_ROOT` 是可替换常量，测试用临时目录伪造 procfs。
-- `_ownership_guard()` 是 `.test-env/guard`（稳定 inode、永不删除；不复用会被清理重建的 `lock`）上的 `flock(LOCK_EX)`，只覆盖短临界区：快照 / 信号发起（含身份复核）/ 清理 / `start` 的占用与发布。**drain 等待期间不持锁**，所以显式 `stop` 仍能对 `restart` 正在等的 PID 发信号。`open(..., O_EXCL)` 的 `lock` 仍是"实例已占用"的标记，`_start_locked` 在锁内把陈旧/僵尸 pid 与它的 lock/build-info 作为**一组**清掉再占位（否则会先删 pid、再被旧 lock 挡住）。
-- `restart`：`SIGTERM` → 无界等待（identity）→ 持锁判定 generation：仍是自己 ⇒ 清理并发布；已被重新发布 ⇒ 放弃（exit 1，不动新手实例）；已被释放（例如显式 `stop` 清掉了）⇒ 直接发布新实例。没有 deadline，也不发 `SIGKILL`。
-- 平台限制：Python 未暴露 `pidfd_send_signal`，身份复核与 `kill` 是两次系统调用（`guard` 把 TOCTOU 压到临界区内，但仍不是原子）；`ps` 的 `lstart` 只有秒级精度；遗留的裸 pid 文件没有原始身份，无法区分真实例与复用该号的无关进程；`guard` 只约束协作的 launcher，不约束外部 `kill`。
-- 探针不可用时的语义：drain 等待把失败当"还没退出"重试，不重置换源、不当作退出；`restart` 的无界等待在连续 `PROBE_ERROR_LIMIT` 次失败（约 5s）后抛 `ProbeUnavailable` 并以可操作性错误退出（状态与进程都保留）；`stop` 的有界等待只受 deadline 约束，升级前复核失败则 **exit 1** 并保留进程与状态（失败的应急停止不得以 0 退出）；`start` 的存活判定未知时拒绝清理与启动；`status` 打印 `unknown (...)`。
+身份记录放在 `lock`（而不是 pid 文件的多行格式，也不是第三份文件）的理由：多行 pid 文件会破坏"pid 文件是裸数字"的对外契约；独立身份文件会引入"指针已写、身份未写"的半状态。放进 `lock` 则与既有 claim / generation 同源 —— **一个产物、一次原子替换，把 generation + pid + incarnation 绑在一起**。
 
+**发布顺序（publish-then-release）**：`start` 不直接 spawn 网关，而 spawn `scripts/test_env_exec.py`（exec shim）。shim 用 `pass_fds` 继承 pipe 读端并阻塞读取（无 `preexec_fn`）；launcher 在它仍是 shim 时**先写裸数字指针**、捕获身份后原子写完整记录与 build-info，**最后**写一个 ready 字节，shim 收到后 `execv` 真正的二进制且 **pid 不变**（exec 不改变 start-time / `lstart`，所以发布时记下的身份对网关同样有效）。
+
+四条不变式：
+
+- 发布成功前绝不执行；launcher 死亡（写端关闭）时 shim 读到 EOF 就以 `EXIT_NO_LAUNCHER` 退出、永不 exec。
+- **ready 字节是不可逆提交点**：此后（包括 `close()`、`log()` 的 `flush()` 撞上已关闭的 stdout）任何异常都**不得**进入回收 / 清理路径 —— 网关已在跑且状态已发布，回收它会截断在途请求并丢掉活实例状态。提交点之后的收尾只做 best-effort（`suppress(OSError)`），成功的 `stop` / `restart` 的结果行同理（`log_quiet`）。
+- 提交点之后 stdout 真正断管（读端关闭）：`log_quiet` 检测到**真实** `flush` 失败后把 stdout `dup2` 到 `/dev/null`，避免解释器退出时的再次 flush 把成功的启动变成 **exit 120**（仅真实断管时重定向，绝不动别人的 stdout）。
+- 提交点之前失败必须**确认回收**（关写端 → EOF → 有界 `wait` → 必要时 SIGTERM），确认到 ⇒ 清 claim（此时即便指针写失败也可清）；确认不到 ⇒ 保留状态 + exit 1，不谎报已清理。
+- 保留的"未确认回收"状态分两种、都 fail closed：**claim + 裸数字指针**（指针尽早写，便于后续核实）⇒ 后续命令只能验证该 pid 的缺席（`pid_running`），存活 / 探针未知一律 `unconfirmed`；**claim 无指针**（指针写入失败或 launcher 在写指针前退出）⇒ `unpublished`，因为无法证明"没 spawn 过"。两者都**绝不凭裸 pid 发信号**、绝不清理、绝不 spawn，只提示人工核实与手工清理；确认缺席（僵尸 / 不存在）后才按 `gone` 释放。
+
+**分类矩阵**（`_classify_state` 只读、不需要 guard；改状态者在 guard 内调用）：
+
+| 观测 | 判定 | 动作 |
+|---|---|---|
+| 无指针且无记录（或仅遗留裸令牌） | `absent` | 无可停；`start` 整组清掉遗留 lock/build-info 后占位 |
+| 完整记录 + 指针一致 + token 匹配 | `ours` | `stop` / `restart` 可发信号 |
+| 完整记录 + token 不匹配（已退出 / 僵尸 / 号被复用） | `gone` | 释放死 claim，不发信号 |
+| 探针抛 `ProbeUnavailable` | `unknown` | 不发信号、不清理、exit 1 |
+| 只有裸数字 / 无身份记录且进程存活 | `legacy` | 绝不采纳、绝不发信号、绝不清理，exit 1 提示人工核实 |
+| claim 记录（`pid:null`）+ 无指针 | `unpublished` | 无法证明"没 spawn 过"（指针写入本身可能失败，如 ENOSPC）：fail closed 保态，提示人工核实后可手工删除 |
+| claim 记录（`pid:null`）+ 有指针 | `unconfirmed` | 指针可能是未回收的 exec shim：**绝不凭 pid 发信号**，也不清理；只有 `pid_running` 确认缺席才转为 `gone` |
+| 完整记录但无指针 / 指针与记录不一致 / 记录不可解析 | `dangling` / `invalid` | exit 1，什么都不动 |
+
+**探针三态与来源钉死**（沿用 0005，本次扩两处）：
+
+- `/proc/<pid>/stat` 的 ENOENT **不再直接等于"已退出"**：先确认 procfs 仍可信（`PROC_ROOT` 是目录且 `self/stat` 可读），再用 `kill(pid, 0)` 佐证 —— 只有 `ESRCH` 才算确认退出；成功 / EPERM / procfs 不可信一律 `unknown`。这堵住了"procfs 被卸载/覆盖后所有 pid 都读成退出"。
+- proc token **带 boot 标签，且来源钉死**：`proc-starttime:boot:<boot_id>:<ticks>` —— 唯一来源是 `/proc/sys/kernel/random/boot_id`。start-time 只是"自本次启动以来的 tick"，重启后不同进程可能复用同 pid **且** 同 tick；带上 boot 后，跨重启的记录必然 token 不匹配 ⇒ 分类为 `gone`（释放死 claim，绝不发信号）。**不设 `btime` 之类回退**：换来源等于换身份方案，`boot_id` 暂时读不到时若回退，token 由 `boot:…` 变成 `btime:…`，不匹配会被读成"网关已退出"并释放活实例状态 —— 因此读不到 `boot_id` 一律 `unknown`（不产生 token）。同理，`proc-starttime:<ticks>`（发布前）与 `proc-starttime:btime:<epoch>:<ticks>`（不同方案）都无法验证，按 `invalid` 拒绝（fail closed，不比较、不发送）。
+- `stop` 的 SIGKILL 之后不再 `sleep(0.5)` 就宣布成功：改为 `SIGKILL_CONFIRM_SECS`（2s）有界确认（`_confirm_exit`），确认退出才释放 claim；超时仍存活 ⇒ exit 1 保态；确认期探针未知 ⇒ exit 1 保态（"未知"既不是"已退出"也不是"还活着"）。
+- `ps` 路径的三态保持 0005 的语义（无行 + 正常状态 0/1 + `ESRCH` 才算缺席）；`kill(pid, 0)` 只作缺席佐证，永不产生身份令牌、永不授权发信号。
+
+- **为什么把 generation 与身份分开**：只用 OS 身份判所有权，会把"旧进程退出 + pid 被复用（状态没人改）"误判成"新实例接管"；只用 generation 判存活，则 pid 复用时会把陌生进程当成自己的实例继续等待/发信号。两者混用正是要避免的。
+- **遗留回退**：早期 `lock` 没有令牌（空文件），或状态里根本没有 `lock`（PID-only）。此时没有 generation 可比，`_state_is_ours` 退化为「尚无更新发布 + pid 指针一致」；该回退只在遗留状态上生效，且**遗留状态在进程存活时一律 `legacy` → fail closed**（见矩阵），因此回退只出现在"已确认退出 / 僵尸"的清理路径。
+- `_ownership_guard()` 是 `.test-env/guard`（稳定 inode、永不删除）上的 `flock(LOCK_EX)`，只覆盖短临界区：快照 / 信号发起（含身份复核）/ 清理 / `start` 的占用与发布。**drain 等待期间不持锁**，所以显式 `stop` 仍能对 `restart` 正在等的 PID 发信号。`O_EXCL` 创建的 `lock` 仍是"实例已占用"的标记，`_start_locked` 在锁内把陈旧/僵尸/未完成 claim 与它的 lock/build-info 作为**一组**清掉再占位。
+- `restart`：`SIGTERM` → 无界等待（identity）→ 持锁判定 generation：仍是自己 ⇒ 清理并发布；已被重新发布 ⇒ 放弃（exit 1，不动新手实例）；已被释放 ⇒ 直接发布新实例。没有 deadline，也不发 `SIGKILL`。
+- 平台限制：Python 未暴露 `pidfd_send_signal`，身份复核与 `kill` 是两次系统调用（`guard` 把 TOCTOU 压到临界区内，但仍不是原子）；`ps` 的 `lstart` 只有秒级精度；`guard` 只约束协作的 launcher，不约束外部 `kill`；**本次之前发布的裸 pid 状态没有原始身份**，升级后旧实例仍在运行时 `stop` / `restart` / `start` 一律 exit 1 提示人工核实并自行停进程，状态只在一个**确认退出**之后被释放 —— 刻意的运维代价，换取"绝不把复用 pid 的陌生进程当网关"。
+- 探针不可用时的语义：drain 等待把失败当"还没退出"重试（不重置换源、不当作退出）；`restart` 的无界等待在连续 `PROBE_ERROR_LIMIT` 次失败（约 5s）后抛 `ProbeUnavailable` 并以可操作性错误退出（状态与进程都保留）；`stop` 的有界等待只受 deadline 约束，升级前复核失败或 SIGKILL 确认失败/未知则 **exit 1** 并保留进程与状态；`start` 的存活判定未知时拒绝清理与启动；`status` 打印 `unknown (...)`。
 ### 响应压缩：三层各管一段
 
 | 层 | 覆盖对象 | 时机 | 代价 |
@@ -146,12 +179,19 @@ CI 的版本门禁（`.github/workflows/release.yml`）同样从根 `Cargo.toml`
 - 网关不给 drain 设超时、不取消在途响应；唯一在信号上提前结束的响应是 `GET /api/inflight` 观察流（`InflightDrain`），且它以正常 EOF 结束、不合成错误帧
 - `serve_with_graceful_shutdown` 是唯一的 serve / drain 接线点；`InflightDrain` 的 sender 只在那里的信号 future 里翻成 `true`
 - `/api/inflight` 的 drain 短路是**可选扩展**：缺少 `InflightDrain` 时流只在 registry 被 drop 时结束（历史行为）
-- `just test-env restart` 永不发 `SIGKILL` 且无 deadline；`just test-env stop` 的 5s `SIGTERM` → `SIGKILL` 只属于显式 `stop`
+- `just test-env restart` 永不发 `SIGKILL` 且无 deadline；`just test-env stop` 的 5s `SIGTERM` → `SIGKILL` 只属于显式 `stop`，且 SIGKILL 之后必须经 `SIGKILL_CONFIRM_SECS` 有界确认才释放状态
+- `.test-env/pid` 永远是一行裸数字；进程身份只存在于 `lock` 的发布记录（`generation + pid + source + token` 同一次原子替换），`pid` / `lock` 的记录不一致即 `invalid`（fail closed）
+- 只有数字、没有身份记录的**遗留状态**在进程存活时一律 `legacy`：绝不采纳、绝不发信号、绝不清理；只有确认退出 / 僵尸才释放
+- 持久化身份必须能区分启动周期，且来源钉死：proc token 形如 `proc-starttime:boot:<boot_id>:<ticks>`，唯一来源 `/proc/sys/kernel/random/boot_id`（**不设 `btime` 等回退** —— 换来源会让"boot_id 暂时读不到"变成"网关已退出"）；读不到 boot_id ⇒ 探针 `unknown`（不产生 token）；两段式旧 proc token 与 `btime:` token 一律按 `invalid` 拒绝
+- ready 字节是 `start` 的最后一步，也是**不可逆提交点**：提交之后的任何异常（含 stdout 关闭导致的 `flush` 失败）都不得回收进程或清理状态；提交前失败必须先确认 shim 回收（关写端 → EOF → 有界 `wait`），确认不到就保留状态并非零退出
+- `claim + 指针` 与 `claim` 无指针（未确认回收）状态永不被当作"可清"：前者只验证该 pid 的缺席，后者无法证明"没 spawn 过"；两者存活 / 未知一律 fail closed，绝不凭裸 pid 发信号
+- 成功提交后 stdout 真实断管时，`log_quiet` 把 stdout `dup2` 到 `/dev/null`（只在真实 `flush` 失败时），成功的 `start` / `stop` / `restart` 退出码不得被解释器退出 flush 改成 120
 - 进程存活/身份判定只用 `_capture_identity` / `_probe_identity`（来源在捕获时钉死：`/proc` start-time 或 `ps`；僵尸 state `Z` 一律视为已退出；探针失败抛 `ProbeUnavailable`，绝不返回"已退出"）
-- 探针错误与"已退出"绝不混用：只有成功读到的可比 token，或 `ps` 无输出 + 正常状态 0/1 + `kill(pid, 0)` 的 `ESRCH` 佐证，才能判定退出；`kill(pid, 0)` 的成功/EPERM 一律是未知，而且它永远不产生身份令牌
+- 探针错误与"已退出"绝不混用：只有成功读到的可比 token，或 `/proc` ENOENT **且** procfs 仍可信（`self/stat` 可读）**且** `kill(pid, 0)` 返回 `ESRCH`，或 `ps` 无输出 + 正常状态 0/1 + `kill(pid, 0)` 的 `ESRCH`，才能判定退出；`kill(pid, 0)` 的成功/EPERM 一律是未知，而且它永远不产生身份令牌
 - 所有权只用 `_state_generation()`（`lock` 标记里的发布令牌，每次占用实例由 `_acquire_lock` 写入新 UUID）；OS 身份绝不参与清理/发布判定，generation 绝不参与等待/信号判定，且 generation 不依赖 inode / 时间戳等可回收元数据
 - `.test-env/guard` 永不被 `_cleanup_state` 删除（重建会换 inode，两个 launcher 可同时持锁）；`flock` 不跨 drain 等待持有
-- `lock` 标记只在 `_start_locked` 的持锁临界区内以 `O_EXCL` 创建并写入令牌；`_cleanup_state` 连同 pid / build-info 一起删除它
+- `lock` 标记只在 `_start_locked` 的持锁临界区内以 `O_EXCL` 创建并写入 claim 记录（`pid:null`），完整记录随后以原子替换写入；`_cleanup_state` 连同 pid / build-info 一起删除它
+- `start` 的 spawn 目标是 `scripts/test_env_exec.py`（exec shim），不是二进制本身；shim 只用 `pass_fds` 继承 pipe 读端，`start` 不使用 `preexec_fn`；ready 字节在指针 / 记录 / build-info 之后才写
 - `CompressionLayer` 始终注册在 `http_log` 之后（更外层），顺序不可调换
 - UI fallback 永远不经过 `build_router` 的中间件栈；其 `Content-Encoding` / `Vary` / `Cache-Control` 由 `ui_handler` 自己设置
 - UI 静态资源缓存头按 `assets/` 前缀分档：`assets/**` 为 `public, max-age=31536000, immutable`，`index.html`（及未来根级无 hash 文件）为 `no-cache` 且带 `ETag`，`If-None-Match` 命中返空 body `304`；ETag 取自**实际下发表示**（`.br`/`.gz` sibling 与 identity 各自独立）
@@ -168,7 +208,8 @@ CI 的版本门禁（`.github/workflows/release.yml`）同样从根 `Cargo.toml`
 - 端到端：`scripts/test-env.py` 启动 release 二进制测试真实行为
 - 优雅关闭（bin 测试）：`sag-gateway/src/main.rs` 的 `graceful_shutdown_ends_dashboard_stream_and_drains_started_response` 用真实 localhost socket + 真实 admin router（`/api/inflight`）+ 合成 gated SSE handler，断言三者：观察流在信号后立即 EOF、信号前开始的流仍能送达最后一帧、serve future 只在最后一个连接结束后 resolve。gated handler 用 `oneshot` 放行，不靠 sleep 排序
 - 观察流短路（单元）：`sag-admin/src/admin_inflight.rs` 的 `stream_ends_on_shutdown_signal_with_live_registry` / `stream_first_polled_after_shutdown_ends_without_a_frame` / `pending_snapshot_does_not_outrun_the_drain_signal`
-- launcher 策略（单元）：`scripts/tests/test_test_env.py`（50 例）用假时钟 + 假进程 + 伪 procfs 覆盖：`restart` 超过 5s 仍只发 SIGTERM 且旧进程退出后才 start；`stop` 到点 SIGKILL / 及时退出不 SIGKILL；**两个并发 restart**（后到者检测到 generation 变化后放弃，不 spawn、不动新实例）；**restart + 显式 stop + 后续 start**（只剩一个实例，后续 start 被拒绝）；**PID 复用**（等待立即结束、不向复用者发信号、重启照常继续）；**僵尸 + 既有 lock 的 start**（整组清理后成功占位）；generation 与 OS 身份互不影响；**探针失败**（drain 中瞬时 `ps`/`/proc` 失败后重试成功、连续失败到上限后 fail closed、`start` / `stop` 首次探测未知即失败、`status` 报 unknown）；**PID-only（遗留）状态**的 graceful / forced 释放与并发替换保护；`ps` 静默被杀（`-9`）/ 意外状态 / 带诊断输出为未知、空输出 0/1 的 `ESRCH` 佐证（含真实 `ps` 结果序列贯穿 restart：无提前清理/启动/`SIGKILL`）、`stop` 升级复核不可用时的非零退出
+- launcher 策略（单元 + 真实进程）：`scripts/tests/test_test_env.py`（108 例：103 例假时钟 / 假进程 / 伪 procfs + 5 例真实隔离进程）覆盖：
+`restart` 超过 5s 仍只发 SIGTERM 且旧进程退出后才 start；`stop` 到点 SIGKILL / 及时退出不 SIGKILL；**两个并发 restart**（后到者检测到 generation 变化后放弃，不 spawn、不动新实例）；**restart + 显式 stop + 后续 start**（只剩一个实例，后续 start 被拒绝）；**PID 复用**（等待立即结束、不向复用者发信号、重启照常继续）；**僵尸 + 既有 lock 的 start**（整组清理后成功占位）；generation 与 OS 身份互不影响；**探针失败**（drain 中瞬时 `ps`/`/proc` 失败后重试成功、连续失败到上限后 fail closed、`start` / `stop` 首次探测未知即失败、`status` 报 unknown）；**遗留裸 pid 状态**的拒绝（有无 generation / 探针未知）与"仅确认退出后释放"；`ps` 静默被杀（`-9`）/ 意外状态 / 带诊断输出为未知、空输出 0/1 的 `ESRCH` 佐证（含真实 `ps` 结果序列贯穿 restart：无提前清理/启动/`SIGKILL`）、`stop` 升级复核不可用时的非零退出；**发布期身份**（`lock` 记录 / 裸数字指针 / claim 记录 / 严格解析 / 原子替换 / 发布期探针重试）；**握手**（真实进程：ready 字节前不 exec、exec 后 pid 与身份不变、EOF 不启动、发布异常回收真实 shim）；**未完成 claim**（`claim + 指针` 与 `claim` 无指针都 fail closed 保态；指针写失败（ENOSPC）+ 回收未确认的窗口；确认回收后本次失败可清）；**dangling / invalid** fail closed；**SIGKILL 确认**（延迟退出仍释放、永不退出保态、确认期未知保态）；**procfs ENOENT**（procfs 不可信 / 存活 / EPERM / 非正 pid 一律 unknown，`ESRCH` 才确认缺席）；**boot 标签**（跨重启同 pid 同 tick ⇒ `gone` 且不发信号、无 `btime` 回退、`boot_id` 暂时不可读 ⇒ `unknown` 保态且恢复后可继续（双方向）、旧两段式 / `btime` token 拒绝）；**提交点**（真实进程：ready 后 stdout 关闭不再回收网关 / 不清状态）；**未确认回收**（`claim + 指针` 与 `claim` 无指针都跨命令 fail closed、指针写失败 + 回收未确认的窗口、确认回收后本次失败可清理、确认缺席后才释放）；**真实断管**（子进程 stdout 读端关闭 ⇒ 启动退出码仍为 0、stderr 无 `Exception ignored`）
 
 ## 变更记录
 - [0001 初始化](changes/0001-initial.md)
@@ -176,3 +217,4 @@ CI 的版本门禁（`.github/workflows/release.yml`）同样从根 `Cargo.toml`
 - [0003 HTTP 响应压缩：SSE 防护头、UI 构建期预压缩、动态压缩层](changes/0003-http-response-compression.md)
 - [0004 内嵌 UI 静态服务：缓存分档、兜底收窄、零拷贝与 ETag](changes/0004-ui-static-cache-and-fallback.md)
 - [0005 优雅重启：连接 drain、观察流短路与无截止时间的重启](changes/0005-graceful-restart.md)
+- [0006 test-env 启动器：发布期持久化身份、exec 握手与失败保态](changes/0006-test-env-identity-and-exec-handshake.md)

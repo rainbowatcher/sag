@@ -70,6 +70,15 @@ const emit = defineEmits<{
 }>()
 
 const adding = ref(false)
+/**
+ * `true` only while the `POST /api/providers` is actually awaited.
+ *
+ * `adding` spans the whole submit attempt (buttons, dismissal, double-submit),
+ * but the draft lock must not cover the validation phase: a validation failure
+ * focuses the offending control (`revealAndFocus`), and an `inert` panel refuses
+ * focus — the error would then land nowhere.
+ */
+const inFlight = ref(false)
 const apiError = ref("")
 
 // ── Quick-route continuation intent ─────────────────────────────────
@@ -116,7 +125,15 @@ async function revealTab(tab: TabValue) {
  */
 async function revealAndFocus(tab: TabValue, focus: () => boolean | Promise<boolean>) {
   await revealTab(tab)
-  if (!(await focus())) errorBanner.value?.focus()
+  await focus()
+  // The helpers report "element exists", which is not proof: hidden panels and
+  // `inert` subtrees refuse focus. Verify the real `document.activeElement` and
+  // fall back to the banner, so a refused focus never swallows the message.
+  const panel = panelEl(tab)
+  const active = document.activeElement
+  if (!active || active === document.body || active === panel || !panel?.contains(active)) {
+    errorBanner.value?.focus()
+  }
 }
 
 function focusName(): boolean {
@@ -306,6 +323,10 @@ const form = useForm({
     const filteredStrip = stripFields.value.filter((f) => f.trim().length > 0)
     const fallbackKind = toChatIrFallback(fallback.value)
 
+    // Only the request itself locks the draft (`inFlight`); `adding` above keeps
+    // the attempt exclusive but leaves the panels focusable, so the validation
+    // failures in this function can still reveal their field.
+    inFlight.value = true
     try {
       await store.addProvider({
         name: savedName,
@@ -339,6 +360,8 @@ const form = useForm({
     } catch (e: any) {
       apiError.value = getErrorMessage(e)
       throw e
+    } finally {
+      inFlight.value = false
     }
   },
 })
@@ -431,13 +454,24 @@ function onEnabledModelsUpdate(next: string[]) {
         {{ apiError }}
       </div>
 
-      <div ref="tabsHost" class="min-h-0 min-w-0 flex-1 overflow-y-auto px-2 pb-4 sm:px-6">
+      <div
+        ref="tabsHost"
+        class="min-h-0 min-w-0 flex-1 overflow-y-auto px-2 pb-4 sm:px-6"
+        :aria-busy="inFlight"
+      >
         <!-- Every constraint inside this form is validated in JS
              (`provider-timeout.ts` + `ApisEditor`), so there is no `@invalid`
              listener: the timeout fields are deliberately text inputs (a
              `type=number` field would report `""` for in-progress text like
              `1e`, losing the raw draft and any native `invalid` state). -->
         <form id="provider-add-form" @submit.prevent="handleSubmit">
+          <!-- While the POST is in flight (`inFlight`) the payload is already
+               snapshotted, so every draft entry is locked: `inert` covers each
+               panel subtree as a whole (native inputs, nested key / KV editors,
+               reka triggers), while the tab strip above stays usable. The lock
+               starts after validation, so a rejected submit can still focus its
+               field; async writes that outlive the lock (probe backfill) are
+               dropped at their own boundary. -->
           <Tabs v-model="activeTab" :unmount-on-hide="false">
             <TabsList class="mb-4">
               <TabsTrigger value="basic">{{ $t("providers.tabs.basic") }}</TabsTrigger>
@@ -447,7 +481,12 @@ function onEnabledModelsUpdate(next: string[]) {
             </TabsList>
 
             <!-- ─── Tab: Basic ──────────────────────────────────── -->
-            <TabsContent value="basic" force-mount class="data-[state=inactive]:hidden">
+            <TabsContent
+              value="basic"
+              force-mount
+              class="data-[state=inactive]:hidden"
+              :inert="inFlight || undefined"
+            >
               <div data-tab-panel="basic" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <form.Field name="name" #default="{ field }">
                   <Field :data-invalid="isInvalid(field)">
@@ -501,7 +540,12 @@ function onEnabledModelsUpdate(next: string[]) {
             </TabsContent>
 
             <!-- ─── Tab: APIs ───────────────────────────────────── -->
-            <TabsContent value="apis" force-mount class="data-[state=inactive]:hidden">
+            <TabsContent
+              value="apis"
+              force-mount
+              class="data-[state=inactive]:hidden"
+              :inert="inFlight || undefined"
+            >
               <div data-tab-panel="apis" class="min-w-0 space-y-4">
                 <ApisEditor
                   ref="apisEditor"
@@ -510,13 +554,19 @@ function onEnabledModelsUpdate(next: string[]) {
                   :api-keys="apiKeys"
                   :proxy-mode="proxyMode"
                   :provider-headers="parsedHeadersValue()"
+                  :locked="inFlight"
                   raw-timeout-inputs
                 />
               </div>
             </TabsContent>
 
             <!-- ─── Tab: Models ─────────────────────────────────── -->
-            <TabsContent value="models" force-mount class="data-[state=inactive]:hidden">
+            <TabsContent
+              value="models"
+              force-mount
+              class="data-[state=inactive]:hidden"
+              :inert="inFlight || undefined"
+            >
               <div data-tab-panel="models" class="space-y-3">
                 <ProviderModelsTab
                   :provider-name="form.state.values.name"
@@ -534,7 +584,12 @@ function onEnabledModelsUpdate(next: string[]) {
             </TabsContent>
 
             <!-- ─── Tab: Advanced ───────────────────────────────── -->
-            <TabsContent value="advanced" force-mount class="data-[state=inactive]:hidden">
+            <TabsContent
+              value="advanced"
+              force-mount
+              class="data-[state=inactive]:hidden"
+              :inert="inFlight || undefined"
+            >
               <div data-tab-panel="advanced" class="space-y-4">
                 <ProviderAdvancedTab
                   v-model:headers="headers"

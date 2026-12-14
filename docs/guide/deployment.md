@@ -97,8 +97,8 @@ CMD ["sag", "--config", "/etc/sag/gateway.toml"]
 
 ```bash
 just build-test        # 一次性：pnpm build UI → cargo --features embed-ui
-just test-env start    # 后台拉起，pid / lock / build-info 写入 .test-env/
-just test-env status   # 查 pid / uptime / binary mtime / config mtime / log tail
+just test-env start    # 后台拉起，pid / lock / build-info 写入 .test-env/（发布成功后才 exec 网关）
+just test-env status   # 查 pid / 记录的身份 / uptime / binary mtime / config mtime / log tail
 just test-env restart  # SIGTERM → 等旧进程真正退出（无 deadline，不 SIGKILL）→ start
 just test-env stop     # SIGTERM → 5s grace → SIGKILL（应急路径，会截断在途响应）
 ```
@@ -155,7 +155,8 @@ SAG 处理 `SIGINT` 与 `SIGTERM` 信号以实现优雅关闭：收到信号后*
 
 启动器的状态迁移动由 `.test-env/guard` 上的 `flock` 串行化（短临界区：快照、发信号、清理、`start` 的占用与发布），**drain 等待期间不持锁**，所以 `restart` 正在等的时候显式 `stop` 仍然能对同一个 PID 发信号。两个独立作用域：
 
-- **launcher generation**（`lock` 标记里的发布令牌：`_acquire_lock` 每次占用实例都写入一枚新 UUID）决定**清理与发布**：状态已被并发操作重新发布（令牌变了）时，旧操作不删、不覆盖新手实例。刻意不用 pid 文件的 inode / mtime 当 generation —— inode 会被回收，"每次发布都有不同 inode"并不成立。没有 `lock` 的**遗留 PID-only 状态**（只有 pid 指针）用「尚无更新发布 + pid 指针仍指向被观察的进程」判定，`stop` 成功结束后照样释放它，不会留下 stale 指针。
+- **launcher generation**（`lock` 记录里的 `generation`：`_acquire_lock` 每次占用实例都以 claim 记录写入一枚新 UUID）决定**清理与发布**：状态已被并发操作重新发布（generation 变了）时，旧操作不删、不覆盖新手实例。刻意不用 pid 文件的 inode / mtime 当 generation —— inode 会被回收，"每次发布都有不同 inode"并不成立。
+- **身份随发布持久化**：`.test-env/pid` 始终是一行裸数字（`kill $(cat .test-env/pid)` 与旧脚本可用），身份写在同一份 `lock` 记录里 —— `{"v":2,"generation":…,"pid":…,"source":"proc"|"ps","token":…}`，与 generation、pid 一次原子替换。四个子命令动作前先分类：只有"完整记录 + 指针一致 + token 匹配"才发信号；token 不匹配（已退出 / 僵尸 / 号被复用）只释放死 claim；`claim`（无身份）表示 ready 字节从未发出、不可能有网关，可直接清理；**只有数字、没有身份记录的遗留状态**在存活时一律拒绝（exit 1 + 人工核实提示），确认退出才释放。`/proc` ENOENT 也不再直接算退出：需 procfs 仍可信（`self/stat` 可读）且 `kill(pid, 0)` 返回 `ESRCH`；`stop` 的 SIGKILL 之后要经 2s 有界确认看到进程真正退出才宣布"已停止"。Linux 的 proc token 还带 boot 标签（唯一来源 `/proc/sys/kernel/random/boot_id`，**不设 `btime` 等回退** —— 换来源会让"boot_id 暂时读不到"变成"网关已退出"）：不带它的话，重启后同一 pid 的同一起始 tick 会被误认成旧网关；带上之后跨重启必然不匹配（按"已退出"释放，绝不发信号），读不到 boot_id 则不产生 token（未知、保态、恢复后可继续），旧的两段式与 `btime:` token 一律拒绝。
 - **OS 进程身份**（Linux `/proc/<pid>/stat` 的 start-time；macOS / BSD 用 `ps -o stat= -o lstart=`，秒级）决定**等待与信号**：PID 在等待期间被无关进程复用时视为"旧进程已退出"，绝不会跟到、也不会再向复用者发信号；重启照常继续。观察开始时**钉死一个探针来源**，之后只用它；探针读不到（`ps` 起不来、`ps` 被信号杀死即负返回码、`/proc` 读失败、带诊断输出或无法解析）是"未知"而**不是**"已退出"：drain 等待会重试，连续失败约 5s 后 `restart` 放弃并以可操作错误退出（保留状态、不再发信号、不启动替代实例），`stop` 则等满自己的 5s 上限、升级前复核失败就以 **exit 1** 退出并保留进程与状态（自动化不会把失败的应急停止当成成功）。`ps` 无输出且状态为正常的 0/1 时只算"候选缺席"，还要 `kill(pid, 0)` 拿到 `ESRCH` 才算确认退出；成功（进程还在）或 EPERM 都算未知。`kill(pid, 0)` 只用于这一步**佐证**，从不作为身份令牌、也从不授权发信号 —— 不存在"退化为 `kill(pid, 0)` 存在性"的兜底（那无法区分 pid 复用）。
 
 由此得到：
@@ -164,6 +165,8 @@ SAG 处理 `SIGINT` 与 `SIGTERM` 信号以实现优雅关闭：收到信号后*
 - `restart` 等待中执行显式 `stop`：`stop` 按自己的 5s 上限切断并释放状态，`restart` 随后正常启动一个新实例；再执行 `start` 会因实例已在运行而被拒绝（不会出现两个未跟踪的进程）；
 - `start` 的僵尸 / 陈旧状态清理是整组（pid + lock + build-info）的原子占位，不会先删 pid 再被旧 lock 挡住。
 
-**遗留状态回退**：早期版本写的 `lock` 没有令牌（空文件）。这种状态下没有 generation 可比，启动器退回「没有更新的发布 + pid 指针一致」判定，因此无法区分"旧进程已退出"与"新 launcher 恰好复用了同一个 pid"。
+**发布顺序**：`start` 先 spawn `scripts/test_env_exec.py`（exec shim），它阻塞在 pipe 读端等待 ready 字节；launcher 在它尚未 exec 时捕获身份、写裸数字指针与完整记录、写 build-info，**最后**才发这一字节，shim 随即在同 pid 上 `execv` 网关（exec 不改变 start-time / `lstart`，身份因此继续有效）。所以：发布成功前绝不执行；launcher 中途死亡时写端关闭，shim 读到 EOF 就以 `EXIT_NO_LAUNCHER` 退出、永不启动；发布异常时先关写端并用有界 `wait` 确认回收，确认不到就保留状态并以非零退出，不谎报已清理。**ready 字节是不可逆提交点**：提交之后的任何错误（包括 stdout 关闭时 `log` 抛 `BrokenPipeError`）都不会回收网关或清掉状态；真实断管被 `log_quiet` 识别后把 stdout 切到 `/dev/null`，成功操作的退出码不会被解释器退出 flush 改成 120（只在真实断管时重定向）。数字 pid 指针在捕获身份之前就已写入，所以"发布失败且无法确认回收"留下的是 `claim + 裸数字指针`（后续命令只验证该 pid 是否真的不在，存活 / 未知一律保态并非零退出），也可能是 `claim` **无指针**（指针写入失败如 ENOSPC 或 launcher 提前退出）——后者无法证明"没 spawn 过"，同样 fail closed 保态，需人工核实（`ps -ef | grep test_env_exec`）后手工删 `.test-env/{lock,pid,build-info.json}`；只有本次失败已确认回收时才就地清理。
 
-**平台限制**：没有 pidfd（Python 未暴露 `pidfd_send_signal`），身份复核与 `kill` 是两次独立系统调用；`guard` 只对同一 launcher 的协作进程生效（它不约束任意外部 `kill`），且只能把 TOCTOU 窗口压到临界区内。若 pid 文件是遗留的裸 pid（没有本次捕获的原始身份），`stop` 无法区分"真实例"与"复用该号的无关进程"——这一点无法从既有状态里恢复。
+**遗留状态回退**：早期版本写的 `lock` 没有令牌（空文件），或状态里根本没有 `lock`。这种遗留状态在存活时一律 `legacy` → fail closed（不会被采纳），确认退出 / 僵尸后才按「尚无更新发布 + pid 指针一致」释放。
+
+**平台限制**：没有 pidfd（Python 未暴露 `pidfd_send_signal`），身份复核与 `kill` 是两次独立系统调用；`guard` 只对同一 launcher 的协作进程生效（它不约束任意外部 `kill`），且只能把 TOCTOU 窗口压到临界区内。本次之前发布的裸 pid 状态没有原始身份，无法区分"真实例"与"复用该号的无关进程"：升级后旧实例仍在运行时，`stop` / `restart` / `start` 一律 exit 1，需要人工 `ps` 核实并自行停止进程 —— 状态只在一个确认退出之后被释放。

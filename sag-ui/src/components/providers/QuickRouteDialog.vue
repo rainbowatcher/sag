@@ -4,11 +4,10 @@ import { computed, ref, watch } from "vue"
 import { toast } from "vue-sonner"
 import { Button } from "@/components/ui/button"
 import { FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useResponsiveModal } from "@/composables/useResponsiveModal"
 import { t } from "@/lib/i18n"
-import { defaultRouteName } from "@/lib/quickRoute"
+import { defaultRouteName, applyRouteNameInput } from "@/lib/quickRoute"
 import { getErrorMessage } from "@/lib/utils"
 import { useRouteStore } from "@/stores/routes"
 import type { CreateRoutePayload } from "@/types/api"
@@ -64,6 +63,27 @@ function onOpenChange(v: boolean) {
 
 function preventDismissWhileCreating(event: Event) {
   if (creatingRoute.value) event.preventDefault()
+}
+
+/**
+ * Name draft write.
+ *
+ * `disabled` only lands on the next render, so a same-tick keystroke (an IME
+ * commit racing Enter, a fast paste) must be dropped here. The input is a
+ * **fully controlled** native `<input>` (`:value` + this handler) instead of
+ * `ui/input`'s passive local model: the latter keeps its own copy of the text,
+ * so a dropped write would survive in the DOM and the child's state — the
+ * visible name, the pending `POST /api/routes` and a later retry would then
+ * disagree, and the rejected text could come back on the next edit.
+ *
+ * Hence the native value is put back as well, which keeps draft = DOM = payload.
+ * The class list mirrors `ui/input/Input.vue` (generated component, not edited).
+ */
+function onRouteNameInput(event: Event) {
+  const input = event.target as HTMLInputElement
+  const next = applyRouteNameInput(customRouteName.value, input.value, creatingRoute.value)
+  if (input.value !== next) input.value = next
+  customRouteName.value = next
 }
 
 // Vaul gates drag / overlay / Escape behind `dismissible`; the desktop Dialog
@@ -148,12 +168,13 @@ async function confirmCreateRoute() {
           <FieldLabel for="quick-route-name" class="shrink-0">{{
             $t("providers.models.routeNameLabel")
           }}</FieldLabel>
-          <Input
+          <input
             id="quick-route-name"
-            :model-value="customRouteName"
+            :value="customRouteName"
+            :disabled="creatingRoute"
             :placeholder="$t('providers.models.routeNamePlaceholder')"
-            class="w-full max-w-56 min-w-0 font-mono text-sm"
-            @input="customRouteName = ($event.target as HTMLInputElement).value"
+            class="border-input placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive flex h-9 w-full max-w-56 min-w-0 rounded-md border bg-transparent px-3 py-1 font-mono text-sm shadow-sm transition-colors focus-visible:ring-3 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            @input="onRouteNameInput"
             @keydown.enter.prevent="canConfirmRoute && confirmCreateRoute()"
           />
         </div>

@@ -39,6 +39,15 @@ const emit = defineEmits<{
 
 const open = ref(true)
 const saving = ref(false)
+/**
+ * `true` only while the `PUT /api/providers` is actually awaited.
+ *
+ * `saving` spans the whole save attempt (buttons, dismissal, double-submit),
+ * while the draft lock is tied to the request: keeping them apart means a
+ * rejected save never holds the panels `inert` (an `inert` subtree refuses
+ * focus, so a validation error could not be revealed).
+ */
+const inFlight = ref(false)
 const apiError = ref("")
 
 // ── Quick-route continuation intent ─────────────────────────────────
@@ -226,6 +235,8 @@ async function handleSubmit() {
     // to reset a provider that was saved as enabled/disabled.
     payload.proxy_mode = proxyMode.value
 
+    // Only the request itself locks the draft (see `inFlight`).
+    inFlight.value = true
     await store.updateProvider(props.provider.name, payload)
     toast.success(t("providers.toast.updated", { name: props.provider.name }))
 
@@ -250,6 +261,7 @@ async function handleSubmit() {
     apiError.value = msg
     toast.error(msg)
   } finally {
+    inFlight.value = false
     saving.value = false
   }
 }
@@ -308,12 +320,19 @@ function onEnabledModelsUpdate(next: string[]) {
         {{ apiError }}
       </div>
 
-      <div class="min-w-0 flex-1 overflow-y-auto px-2 pb-4 sm:px-6">
+      <div class="min-w-0 flex-1 overflow-y-auto px-2 pb-4 sm:px-6" :aria-busy="inFlight">
         <!-- All four panels stay mounted: `ApisEditor` owns the `apis` draft and
              its `validate()`, so the model tab's "save and continue" must run
              the very same validation as the footer button. Unmounting a hidden
              panel would leave `apisEditor` null and silently skip that check
              (see ProviderAddForm, same layout). -->
+        <!-- While the PUT is in flight (`inFlight`) the payload is already
+             snapshotted, so every draft entry is locked: `inert` covers each
+             panel subtree as a whole (native inputs, nested key / KV editors,
+             reka triggers), while the tab strip above stays usable. The lock
+             starts after validation so a rejected save can still be revealed;
+             async writes that outlive the lock (probe backfill) are dropped at
+             their own boundary. -->
         <Tabs default-value="basic" :unmount-on-hide="false">
           <TabsList class="mb-4">
             <TabsTrigger value="basic">{{ $t("providers.tabs.basic") }}</TabsTrigger>
@@ -323,7 +342,12 @@ function onEnabledModelsUpdate(next: string[]) {
           </TabsList>
 
           <!-- ─── Tab: Basic ──────────────────────────────────── -->
-          <TabsContent value="basic" force-mount class="data-[state=inactive]:hidden">
+          <TabsContent
+            value="basic"
+            force-mount
+            class="data-[state=inactive]:hidden"
+            :inert="inFlight || undefined"
+          >
             <div class="grid grid-cols-2 gap-4">
               <div class="flex items-center justify-between gap-4">
                 <FieldLabel class="shrink-0">{{ $t("common.name") }}</FieldLabel>
@@ -361,6 +385,7 @@ function onEnabledModelsUpdate(next: string[]) {
             value="apis"
             force-mount
             class="min-w-0 space-y-4 data-[state=inactive]:hidden"
+            :inert="inFlight || undefined"
           >
             <ApisEditor
               ref="apisEditor"
@@ -369,12 +394,18 @@ function onEnabledModelsUpdate(next: string[]) {
               :api-keys="apiKeys"
               :proxy-mode="proxyMode"
               :provider-headers="headersMap()"
+              :locked="inFlight"
               raw-timeout-inputs
             />
           </TabsContent>
 
           <!-- ─── Tab: Models ─────────────────────────────────── -->
-          <TabsContent value="models" force-mount class="space-y-3 data-[state=inactive]:hidden">
+          <TabsContent
+            value="models"
+            force-mount
+            class="space-y-3 data-[state=inactive]:hidden"
+            :inert="inFlight || undefined"
+          >
             <ProviderModelsTab
               :provider-name="provider.name"
               :protocol-sections="protocolSections"
@@ -394,7 +425,12 @@ function onEnabledModelsUpdate(next: string[]) {
           </TabsContent>
 
           <!-- ─── Tab: Advanced ───────────────────────────────── -->
-          <TabsContent value="advanced" force-mount class="space-y-4 data-[state=inactive]:hidden">
+          <TabsContent
+            value="advanced"
+            force-mount
+            class="space-y-4 data-[state=inactive]:hidden"
+            :inert="inFlight || undefined"
+          >
             <ProviderAdvancedTab
               v-model:headers="headersList"
               v-model:body-overrides="bodyOverridesList"

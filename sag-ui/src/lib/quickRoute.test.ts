@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { defaultRouteName, routeNeedsProviderSave } from "./quickRoute.ts"
+import { applyRouteNameInput, defaultRouteName, routeNeedsProviderSave } from "./quickRoute.ts"
 
 // Boundary tests for the quick-route save gate.
 //
@@ -40,5 +40,15 @@ assert.equal(routeNeedsProviderSave({ name: "volc", enabledModels: ["a"] }, "b")
 // is still empty (Add form before typing a name).
 assert.equal(defaultRouteName("volc", "deepseek-v4-flash"), "volc/deepseek-v4-flash")
 assert.equal(defaultRouteName("", "gpt-4o"), "gpt-4o")
+
+// The name draft follows the input only while no POST is pending. A save in
+// flight keeps the submitted name: a same-tick keystroke (the input's `disabled`
+// lands one render later) must not make the dialog describe a different route
+// than the request being created.
+assert.equal(applyRouteNameInput("volc/glm-5", "volc/glm-5x", false), "volc/glm-5x")
+assert.equal(applyRouteNameInput("volc/glm-5", "volc/glm-5x", true), "volc/glm-5")
+// Idle edits still clear / rewrite the name, including the empty draft.
+assert.equal(applyRouteNameInput("volc/glm-5", "", false), "")
+assert.equal(applyRouteNameInput("", "a", true), "")
 
 console.log("quickRoute: all assertions passed")

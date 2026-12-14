@@ -4,9 +4,21 @@
 Subcommands
 -----------
 start
-    Spawn `./target/release/sag gateway.test.toml` detached, write
-    `.test-env/{pid, build-info.json}`. The sag binary follows the XDG
-    Base Directory spec (sag-core/src/paths.rs); the launcher overrides
+    Spawn `./target/release/sag gateway.test.toml` detached through the exec
+    shim `scripts/test_env_exec.py`, then publish `.test-env/{pid, lock,
+    build-info.json}` (see "State under `.test-env/`"). Publication is
+    deliberately ordered "identity first, execution second": the shim blocks on
+    a pipe, the launcher captures the pinned process identity of the (not yet
+    exec'd) shim, writes the numeric pid pointer and the identity record, and
+    only then sends the single ready byte that makes the shim `execv` the
+    binary **in the same pid**. So no reader ever sees a running gateway without
+    its published identity, and a crash or failure in between can only leave a
+    claim — the shim exits on pipe EOF instead of starting anything, and the
+    claim is never cleared on the assumption that nothing ran (see "Fail-closed
+    rules"). After the ready byte (the irreversible commit point) nothing that
+    goes wrong — not even a closed stdout — may reap the gateway or drop its
+    state. The sag binary follows the XDG Base Directory spec
+    (sag-core/src/paths.rs); the launcher overrides
     XDG_CONFIG_HOME / XDG_DATA_HOME / XDG_STATE_HOME to project-local
     `.test-env/xdg/{config,data,state}` so the test track is physically
     isolated from the developer's user-level XDG directories:
@@ -19,16 +31,30 @@ start
     `.test-env/stderr.log` so panics and non-tracing `Error:` output
     leave a trace instead of vanishing silently.
     Locks are acquired atomically (O_EXCL) so two concurrent `start`
-    calls cannot both proceed past the lock check. On any failure during
-    start, lock + pid + build-info are removed. A stale / zombie pid and its
+    calls cannot both proceed past the lock check. A failure during start
+    removes lock + pid + build-info only once the child is confirmed reaped;
+    otherwise the unfinished claim is kept (see "Fail-closed rules"). A stale /
+    zombie pid and its
     associated lock/build-info are cleared together, as one claim, so a dead
-    instance can never block a fresh start.
+    instance can never block a fresh start. A start whose new instance's
+    identity cannot be captured is aborted instead of publishing a pointer that
+    no later command could verify: the shim is reaped (pipe EOF, then SIGTERM /
+    `wait` as a backstop) and the exit is confirmed before the claim is cleared.
+    If the exit cannot be confirmed the state is kept and `start` exits 1.
 
 stop
     Read `.test-env/pid` → SIGTERM the recorded PID, wait up to 5s for
     graceful exit, then SIGKILL. Cleans up lock + pid + build-info.
     This bounded escalation is the **emergency** path: it truncates
-    in-flight responses instead of letting them finish. Two independent
+    in-flight responses instead of letting them finish. The identity recorded
+    at publication is compared with the process currently wearing the number
+    *before* anything is sent: a mismatch means the gateway exited and its pid
+    was reused (release the claim, never signal the stranger), an unanswerable
+    probe is never read as an exit, and a state recording no identity at all is
+    never adopted (`_classify_state` / `_fail_closed`). SIGKILL is followed by a
+    bounded exit confirmation (`SIGKILL_CONFIRM_SECS`): "stopped" is only
+    reported once the incarnation is really gone, and a confirmation that times
+    out or cannot be probed keeps the state and exits 1. Two independent
     scopes are captured at the start: the OS process *incarnation*
     (`ProcessIdentity`, probed through one pinned source) gates the wait, the
     signal and the SIGKILL escalation — a probe that cannot answer is never
@@ -42,8 +68,9 @@ restart
     Graceful restart: SIGTERM the recorded PID and wait for the process to
     actually exit — no deadline, no SIGKILL escalation — so responses that
     were already in flight (including model streams) finish first and the new
-    instance only starts after the old one is gone. If start fails, also
-    clean up state. `restart` tolerates a missing pid file (nothing to stop)
+    instance only starts after the old one is gone. If the publication of the
+    replacement fails, its claim is cleared only after the reaping is confirmed
+    (see `start`). `restart` tolerates a missing pid file (nothing to stop)
     so it can bring up a fresh instance even when no prior service exists.
 
     Every state transition (snapshot, signal, cleanup, claim/publication) is
@@ -54,23 +81,61 @@ restart
     instance (no duplicate / untracked spawn).
 
 status (default when no subcommand given)
-    Print pid / started_at / uptime / binary mtime + size / config path +
-    config mtime / last 20 log lines (from the latest rolling log file).
-    Exits 1 if no `.test-env/pid`.
+    Print pid / recorded identity / started_at / uptime / binary mtime + size /
+    config path + config mtime / last 20 log lines (from the latest rolling log
+    file). Exits 1 if no `.test-env` state, or if the recorded state is
+    unusable/inconsistent.
 
 This script does NOT trigger compilation. To rebuild the binary:
     just build-test
 
 State under `.test-env/`:
-    pid           — text file containing the current SAG process PID
-                     (canonical pointer; written BEFORE build-info.json)
-    lock          — created atomically with O_EXCL; signals "instance owned"
+    pid           — text file holding the bare numeric PID (canonical pointer,
+                     written BEFORE build-info.json and BEFORE execution is
+                     released). Deliberately still a plain number: older
+                     launchers, shell one-liners (`kill $(cat .test-env/pid)`)
+                     and humans keep working — and a number-only state is
+                     *never adopted*, because it names a pid but cannot prove
+                     which incarnation it belongs to.
+    lock          — created atomically with O_EXCL; signals "instance owned" and
+                     carries the publication record as one single-line JSON
+                     object:
+                         {"v":2,"generation":"<uuid>","pid":<int>|null,
+                          "source":"proc"|"ps","token":"<source token>"}
+                     `pid: null` is the *claim* written before the spawn (the
+                     generation gates cleanup from that moment). The complete
+                     record binds generation + pid + incarnation and is written
+                     atomically after the identity is captured. Markers written
+                     before records existed (a bare token, or empty) are
+                     *legacy*: usable as a generation, carrying no identity.
     build-info.json — machine-readable summary of the launch
     guard         — stable inode for the cross-process `flock` that serializes
                      state transitions; never deleted (a recreated file would
                      be a different inode and two launchers could both hold it)
     xdg/          — XDG_* override root (config / data / state); the whole
                      tree is gitignored alongside `.test-env/`
+
+Fail-closed rules for the recorded state (`_classify_state`):
+    - complete record, identity verified against the live pid ⇒ the instance is
+      addressable; `stop` / `restart` may signal it;
+    - complete record, identity mismatch (different token, confirmed absent,
+      zombie) ⇒ the gateway we published has exited; its dead claim is released;
+    - identity source could not answer ⇒ *unknown*: no signal, no cleanup, exit
+      1 with an actionable hint;
+    - no recorded identity (bare numeric pointer / pre-record marker) while the
+      process is alive ⇒ unverifiable: never signalled, never adopted, never
+      cleared; exit 1 asking for manual verification. Only a confirmed exit /
+      zombie releases it;
+    - unfinished publication ⇒ fail closed, and nothing is assumed: a claim
+      with a pid pointer (`unconfirmed`) may be an unreaped exec shim (absence
+      is verified, never signalled), and a claim without one (`unpublished`)
+      cannot even prove that nothing was spawned (the pointer write may have
+      failed after the spawn). Both keep the state and exit 1 with manual
+      recovery steps; only the failure that *confirmed* the reaping clears its
+      own claim;
+    - a complete record without the pid pointer, a pointer that disagrees with
+      the record, or an unparsable record ⇒ *invalid*: exit 1, nothing
+      signalled or cleared.
 
 Logs:
     .test-env/xdg/state/sag/logs/sag.log.YYYY-MM-DD — daily-rotating,
@@ -92,7 +157,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple, NoReturn, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TEST_ENV_DIR = PROJECT_ROOT / ".test-env"
@@ -121,9 +186,18 @@ LOG_GLOB = ".test-env/xdg/state/sag/logs/sag.log.*"
 
 DEFAULT_BINARY = PROJECT_ROOT / "target" / "release" / "sag"
 DEFAULT_CONFIG = PROJECT_ROOT / "gateway.test.toml"
+# Ready-gated exec shim spawned in place of the binary (see `_start_locked`).
+WRAPPER_SCRIPT = Path(__file__).resolve().parent / "test_env_exec.py"
 
 # `stop` only: SIGTERM → SIGKILL escalation deadline (emergency path).
 SIGTERM_GRACE_SECS = 5
+# `stop` only: after SIGKILL, how long the kernel gets to reap before the launcher
+# refuses to report "stopped" (state kept, exit 1).
+SIGKILL_CONFIRM_SECS = 2
+# How long an unpublished child gets to exit before `start` gives up confirming
+# the reaping (state kept, exit 1). The exec shim exits immediately on pipe EOF,
+# so this only ever covers an unresponsive child.
+REAP_CONFIRM_SECS = 2
 # Poll interval of every exit wait (0.2s: fast enough to notice a prompt exit,
 # cheap enough to leave the CPU alone during a long drain).
 EXIT_POLL_SECS = 0.2
@@ -138,6 +212,63 @@ PROBE_ERROR_LIMIT = 25
 
 _COLORS = {"SYS": "\033[36m", "OK": "\033[32m", "ERR": "\033[31m"}
 _RESET = "\033[0m"
+
+
+def _stdout_is_really_broken() -> bool:
+    """Did the *real* stdout just fail to flush (a closed pipe)?
+
+    Only then may the process redirect stdout: a `BrokenPipeError` raised by
+    something else (a patched logger in tests, an embedded consumer) must not
+    touch the caller's stdout.
+    """
+    try:
+        sys.stdout.flush()
+    except (BrokenPipeError, ValueError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _redirect_stdout_to_devnull() -> None:
+    """Point stdout at `/dev/null` after a real EPIPE.
+
+    Python flushes `sys.stdout` again when the interpreter exits and turns a
+    failed flush into **exit status 120**. Once the pipe's reader is gone there
+    is nowhere to deliver output, but the operation itself succeeded (and its
+    exit code must say so), so the remaining writes go to `/dev/null` instead.
+    """
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, ValueError, OSError):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(devnull)
+
+
+def log_quiet(tag: str, msg: str) -> None:
+    """Log an *outcome* line without letting a closed stdout change the result.
+
+    Automation reads exit codes: a `BrokenPipeError` must never turn a
+    successful start / stop / restart into a failure (or, worse, into an abort
+    path that undoes committed work), and the interpreter's exit-time flush
+    must not turn it into status 120 either.
+    """
+    try:
+        log(tag, msg)
+    except BrokenPipeError:
+        if _stdout_is_really_broken():
+            _redirect_stdout_to_devnull()
+    except OSError:
+        pass
 
 
 def log(tag: str, msg: str) -> None:
@@ -231,6 +362,49 @@ def _procfs_available() -> bool:
     return PROC_ROOT.is_dir()
 
 
+def _procfs_trusted() -> bool:
+    """Can procfs answer "no such pid" (rather than "no procfs")?
+
+    A missing `<pid>/stat` only means "no such process" while the tree still
+    answers for ourselves: a wiped / unmounted / partially mounted procfs
+    returns ENOENT for *every* lookup, which must never be read as "everything
+    exited".
+    """
+    if not PROC_ROOT.is_dir():
+        return False
+    try:
+        (PROC_ROOT / "self" / "stat").read_text()
+        return True
+    except OSError:
+        return False
+
+
+def _confirm_absence_from_stat(pid: int, path: Path) -> None:
+    """`<pid>/stat` is missing: corroborate with the kernel, never guess.
+
+    Returns `None` only when the pinned source is still trustworthy *and* the
+    kernel confirms the pid does not exist (`ESRCH`). A pid the kernel still
+    knows (success / EPERM) is [`ProbeUnavailable`], exactly like a procfs that
+    cannot be trusted to answer — unknown, never "exited".
+    """
+    if pid <= 0:
+        # `kill(0, 0)` addresses the process group; never corroborate with it.
+        raise ProbeUnavailable(f"cannot confirm absence of non-positive pid {pid}")
+    if not _procfs_trusted():
+        raise ProbeUnavailable(
+            f"{path} is missing but procfs cannot be trusted to say 'no such pid'"
+        )
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except OSError as exc:
+        raise ProbeUnavailable(
+            f"kill({pid}, 0) failed for a missing {path}: {exc}"
+        ) from exc
+    raise ProbeUnavailable(f"{path} is missing but PID {pid} still exists")
+
+
 def _capture_identity(pid: int) -> Optional[ProcessIdentity]:
     """Observe `pid`'s incarnation and pin the source that answered.
 
@@ -256,17 +430,43 @@ def _probe_identity(identity: ProcessIdentity) -> Optional[str]:
     return _token_from_ps(identity.pid)
 
 
+def _proc_boot_identity() -> Optional[str]:
+    """The boot tag of the *current* boot (`boot:<boot_id>`), or `None`.
+
+    `/proc/<pid>/stat` start time is measured *since boot*, so after a reboot a
+    different process can reuse the same pid **and** the same tick. The
+    published identity therefore includes `/proc/sys/kernel/random/boot_id`.
+
+    Deliberately the **only** source: a fallback (`/proc/stat`'s `btime`) is a
+    *different* identity scheme, so a temporarily unreadable `boot_id` would
+    silently switch schemes, and the resulting token mismatch would read as
+    "the gateway exited" — releasing a live instance's state. `None` therefore
+    means "unknown", never "another boot" (see [`_token_from_stat`]).
+    """
+    try:
+        value = (PROC_ROOT / "sys" / "kernel" / "random" / "boot_id").read_text()
+    except OSError:
+        return None
+    value = value.strip()
+    return f"boot:{value}" if value else None
+
+
 def _token_from_stat(pid: int) -> Optional[str]:
     """`/proc/<pid>/stat` start time; `None` = no such process or a zombie.
 
-    A missing stat file is the kernel's way of saying "no such pid"; any other
-    read error, or a line we cannot parse, is [`ProbeUnavailable`].
+    The token is `proc-starttime:<boot tag>:<ticks>`: the boot tag makes a
+    persisted identity distinguishable across reboots, so a pid+tick reused
+    after a reboot reads as a *different* incarnation (never as "ours").
+    A missing stat file is *not* by itself proof of absence — see
+    [`_confirm_absence_from_stat`] (a vanished procfs answers ENOENT for every
+    pid). Any other read error, or a line we cannot parse, is
+    [`ProbeUnavailable`].
     """
     path = PROC_ROOT / str(pid) / "stat"
     try:
         stat = path.read_text()
     except FileNotFoundError:
-        return None
+        return _confirm_absence_from_stat(pid, path)
     except OSError as exc:
         raise ProbeUnavailable(f"cannot read {path}: {exc}") from exc
     _, sep, rest = stat.rpartition(")")
@@ -276,7 +476,15 @@ def _token_from_stat(pid: int) -> Optional[str]:
         raise ProbeUnavailable(f"unparsable {path}: {stat[:120]!r}")
     if fields[0] == "Z":
         return None
-    return f"proc-starttime:{fields[19]}"
+    boot = _proc_boot_identity()
+    if boot is None:
+        # Without a boot identity a persisted start-time could match a process
+        # from a previous boot: unknown, never a token.
+        raise ProbeUnavailable(
+            f"cannot read a boot identity under {PROC_ROOT}; a bare start-time "
+            "is not distinguishable across reboots"
+        )
+    return f"proc-starttime:{boot}:{fields[19]}"
 
 
 def _token_from_ps(pid: int) -> Optional[str]:
@@ -344,6 +552,319 @@ def _token_from_ps(pid: int) -> Optional[str]:
     raise ProbeUnavailable(f"ps reported no rows for PID {pid}, which still exists")
 
 
+# ── publication record (identity in `lock`) ───────────────────────────────
+#
+# `.test-env/pid` stays a bare numeric pointer on purpose: older launchers,
+# shell one-liners (`kill $(cat .test-env/pid)`) and humans keep working, and a
+# number-only state is *never adopted* — it names a pid but cannot prove which
+# incarnation it belongs to.
+#
+# The incarnation is published inside `lock`, the marker that already carries
+# the publication generation, as one single-line JSON record:
+#
+#     {"v":2,"generation":"<uuid>","pid":<int>|null,"source":"proc"|"ps",
+#      "token":"<source token>"}
+#
+# `pid: null` is the claim `_acquire_lock` writes before the spawn. The complete
+# record (pid + source + token) is written atomically after the identity is
+# captured, and execution is released only afterwards (see
+# `scripts/test_env_exec.py`), so a complete record always means "the identity
+# was pinned before the binary started". A claim means "publication did not
+# finish", which is *not* proof that nothing ran: the numeric pointer is written
+# right after the spawn, so a claim with a pointer may be an unreaped shim and a
+# claim without one may still hide a shim whose pointer write failed. Both are
+# kept and failed closed (recovery in `_fail_closed`).
+#
+# Pre-record markers (a bare token, or empty) are *legacy*: a usable generation,
+# no identity.
+SOURCE_TOKEN_PREFIX = {SOURCE_PROC: "proc-starttime:", SOURCE_PS: "ps-starttime:"}
+
+
+def _proc_token_is_valid(token: str) -> bool:
+    """`proc-starttime:boot:<boot_id>:<ticks>`, with a non-empty boot id.
+
+    Only the unstable-free `boot_id` scheme is accepted. The 2-part form
+    (`proc-starttime:<ticks>`) predates boot-aware identities and the `btime:`
+    form is a *different* scheme (both can be reproduced/moved across reboots
+    and across a temporarily unreadable `boot_id`), so they are rejected rather
+    than compared: a mismatch would read as "our process exited" and release a
+    live instance's state.
+    """
+    parts = token.split(":")
+    if len(parts) != 4 or parts[0] != "proc-starttime" or parts[1] != "boot":
+        return False
+    return bool(parts[2]) and parts[3].isdigit()
+
+
+def _is_unverifiable_proc_token(token: str) -> bool:
+    """A proc token this host cannot verify (`<ticks>` or `btime:<epoch>`).
+
+    Both predate (or bypass) the pinned `boot_id` scheme: neither may be
+    compared, because a mismatch would release a live instance's state.
+    """
+    parts = token.split(":")
+    if len(parts) == 2:
+        return parts[0] == "proc-starttime" and parts[1].isdigit()
+    if len(parts) == 4:
+        return parts[0] == "proc-starttime" and parts[1] == "btime"
+    return False
+
+
+def _token_is_valid(source: str, token: str) -> bool:
+    if source == SOURCE_PROC:
+        return _proc_token_is_valid(token)
+    prefix = SOURCE_TOKEN_PREFIX[source]
+    return token.startswith(prefix) and len(token) > len(prefix)
+LOCK_RECORD_VERSION = 2
+# Attempts for the publication-time capture (one poll interval apart): a
+# transient probe failure right after the spawn must not lose the identity of an
+# instance that is already running.
+PUBLICATION_PROBE_ATTEMPTS = 5
+# The single ready byte that lets the exec shim start the binary. Sent last.
+HANDSHAKE_BYTE = b"\x01"
+
+
+class StateInvalid(Exception):
+    """The recorded state cannot be interpreted.
+
+    Fail closed: a record we cannot read is neither "nothing recorded" (which
+    would clear state or spawn over a live instance) nor "the instance exited".
+    The operator has to look at `.test-env/` and resolve it by hand.
+    """
+
+
+class StartFailed(Exception):
+    """Publication cannot continue: the child must be reaped, the claim cleared."""
+
+
+class PublicationRecord(NamedTuple):
+    """The `lock` marker: publication generation + pinned identity.
+
+    `pid is None` marks a claim whose publication never completed. `legacy`
+    means the marker predates records (bare generation token, or empty): the
+    generation is still usable for ownership, but no identity exists.
+    """
+
+    generation: str
+    pid: Optional[int] = None
+    identity: Optional[ProcessIdentity] = None
+    legacy: bool = False
+
+
+def _is_positive_pid(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _parse_lock_record(text: str) -> PublicationRecord:
+    """Parse the `lock` marker strictly; [`StateInvalid`] on a broken record."""
+    stripped = text.strip()
+    if not stripped:
+        # Legacy (or interrupted before a token was written) marker.
+        return PublicationRecord("", legacy=True)
+    if not stripped.startswith("{"):
+        return PublicationRecord(stripped, legacy=True)  # legacy bare token
+    try:
+        data = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise StateInvalid(f"lock record is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise StateInvalid(f"lock record is not an object: {stripped[:80]!r}")
+    if data.get("v") != LOCK_RECORD_VERSION:
+        raise StateInvalid(
+            f"lock record version {data.get('v')!r} is not {LOCK_RECORD_VERSION}"
+        )
+    generation = data.get("generation")
+    if not isinstance(generation, str) or not generation:
+        raise StateInvalid("lock record has no generation")
+    pid = data.get("pid")
+    if pid is None:
+        if data.get("source") is not None or data.get("token") is not None:
+            raise StateInvalid("claim record carries an identity without a pid")
+        return PublicationRecord(generation)
+    if not _is_positive_pid(pid):
+        raise StateInvalid(f"lock record pid is not a positive integer: {pid!r}")
+    source, token = data.get("source"), data.get("token")
+    if not isinstance(source, str) or source not in SOURCE_TOKEN_PREFIX:
+        raise StateInvalid(f"unknown identity source {source!r}")
+    if not isinstance(token, str) or not _token_is_valid(source, token):
+        # A garbled token would compare unequal to any real observation and
+        # therefore read as "our process exited": never let that pass as valid.
+        # A pre-boot-aware `proc-starttime:<ticks>` token is rejected for the
+        # same reason (a reboot can reproduce both pid and tick).
+        if source == SOURCE_PROC and _is_unverifiable_proc_token(token):
+            raise StateInvalid(
+                f"token {token!r} is not a verifiable proc identity (boot_id "
+                "scheme required; state kept: verify the pid by hand)"
+            )
+        raise StateInvalid(f"token {token!r} is not a {source} identity token")
+    return PublicationRecord(generation, pid, ProcessIdentity(pid, token, source))
+
+
+def _read_lock_record() -> Optional[PublicationRecord]:
+    """Read the `lock` marker; `None` = no marker, [`StateInvalid`] = broken."""
+    try:
+        raw = LOCK_FILE.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StateInvalid(f"cannot read {LOCK_FILE}: {exc}") from exc
+    return _parse_lock_record(raw)
+
+
+def _lock_record_text(record: PublicationRecord) -> str:
+    """Serialize the marker: one JSON line, claim (`pid: null`) or complete."""
+    data = {
+        "v": LOCK_RECORD_VERSION,
+        "generation": record.generation,
+        "pid": record.pid,
+    }
+    if record.identity is not None:
+        data["source"] = record.identity.source
+        data["token"] = record.identity.token
+    return json.dumps(data, sort_keys=True) + "\n"
+
+
+def _write_publication_record(record: PublicationRecord) -> None:
+    """Atomically publish the complete record (generation + pid + identity)."""
+    assert record.pid is not None and record.identity is not None
+    _atomic_write(LOCK_FILE, _lock_record_text(record))
+
+
+def _parse_pid_number(text: str) -> int:
+    """Parse the pointer contents: one bare positive number, nothing else.
+
+    Strict on purpose: a pointer that may be anything else must never be
+    silently read as "no instance" (that would clear state or spawn over a
+    live gateway) — it is [`StateInvalid`], i.e. fail closed.
+    """
+    stripped = text.strip()
+    if not stripped:
+        raise StateInvalid("pid file is empty")
+    try:
+        pid = int(stripped)
+    except ValueError as exc:
+        raise StateInvalid(f"pid file is not a bare number: {stripped!r}") from exc
+    if pid <= 0:
+        raise StateInvalid(f"pid is not positive: {pid}")
+    return pid
+
+
+def _read_pid_number() -> Optional[int]:
+    """Read `.test-env/pid`; `None` = no pointer, [`StateInvalid`] = junk."""
+    try:
+        raw = PID_FILE.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StateInvalid(f"cannot read {PID_FILE}: {exc}") from exc
+    return _parse_pid_number(raw)
+
+
+def _write_pid_number(pid: int) -> None:
+    """Atomically publish the canonical pointer (bare number, unchanged format)."""
+    _atomic_write(PID_FILE, f"{pid}\n")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Replace `path` with `text` in one rename (no truncated reader view).
+
+    A sibling temp file with a unique name (`O_EXCL`, mode 0o644) is written
+    first and then `os.replace`d over the target, so neither the pointer nor the
+    record ever exists in a half-written state — a partial artifact could make a
+    lifecycle command misread a live instance.
+    """
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        try:
+            os.write(fd, text.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _capture_publication_identity(pid: int) -> Optional[ProcessIdentity]:
+    """Identity of the instance just spawned (`None` = it already exited).
+
+    [`ProbeUnavailable`] is retried a bounded number of times: a transient probe
+    failure immediately after the spawn must not lose the identity of a running
+    instance (an identity-less publication could never be verified later, so
+    `_start_locked` aborts instead of publishing one).
+    """
+    last_error: Optional[ProbeUnavailable] = None
+    for attempt in range(PUBLICATION_PROBE_ATTEMPTS):
+        try:
+            return _capture_identity(pid)
+        except ProbeUnavailable as exc:
+            last_error = exc
+            if attempt + 1 < PUBLICATION_PROBE_ATTEMPTS:
+                time.sleep(EXIT_POLL_SECS)
+    assert last_error is not None
+    raise last_error
+
+
+def _release_child(write_fd: int) -> None:
+    """Send the single ready byte that lets the exec shim start the binary.
+
+    Deliberately the LAST publication step: everything a later command needs
+    (pointer + record) is already on disk, so a crash in between can only leave
+    a claim, never a running gateway without state.
+    """
+    os.write(write_fd, HANDSHAKE_BYTE)
+
+
+def _abort_spawn(proc: Optional["subprocess.Popen"], write_fd: Optional[int]) -> bool:
+    """Stop an unpublished child and confirm it is gone (True = confirmed).
+
+    Closing the pipe's write end is the shim's stop signal (it reads EOF and
+    exits without ever launching the binary); SIGTERM then a bounded `wait` is
+    the backstop. A child we cannot confirm gone keeps its state: "start failed"
+    must never be reported while something we cannot see may still be running.
+    """
+    if write_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+    if proc is None:
+        return True
+    try:
+        proc.wait(timeout=REAP_CONFIRM_SECS)
+        return True
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=REAP_CONFIRM_SECS)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _confirm_exit(identity: ProcessIdentity, deadline: float) -> bool:
+    """Bounded exit confirmation after SIGKILL: True = the incarnation is gone.
+
+    Unlike [`_wait_for_exit`], a probe that never recovers is not reported as a
+    plain timeout: [`ProbeUnavailable`] propagates, so `stop` keeps the state
+    and exits 1 instead of guessing "exited" (or "still alive").
+    """
+    while True:
+        try:
+            current = _probe_identity(identity)
+        except ProbeUnavailable:
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if current != identity.token:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+        time.sleep(EXIT_POLL_SECS)
+
+
 @contextlib.contextmanager
 def _ownership_guard():
     """Serialize launcher state transitions across processes.
@@ -374,16 +895,17 @@ def _ownership_guard():
             os.close(fd)
 
 
-def _acquire_lock() -> None:
-    """Atomically create the lock marker, or exit 1 if it already exists.
+def _acquire_lock() -> str:
+    """Atomically claim the state; returns the fresh publication generation.
 
-    The marker carries a fresh publication token (a UUID): together with the
-    pid file it is the launcher's *generation*, the value that gates cleanup
-    and republication (see `_state_generation`). Writing it here — while the
-    caller holds the guard — is what makes each claim unique; nothing is
-    derived from filesystem metadata (inodes are recyclable).
+    The marker is created with `O_EXCL` and immediately carries the *claim*
+    record (`pid: null`): the generation gates cleanup and republication from
+    here on, while the identity is filled in after the spawn (see
+    [`_write_publication_record`]). Writing it here — under the guard — is what
+    makes each claim unique; nothing is derived from filesystem metadata
+    (inodes are recyclable).
     """
-    token = uuid.uuid4().hex
+    generation = uuid.uuid4().hex
     try:
         fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
@@ -395,9 +917,10 @@ def _acquire_lock() -> None:
         )
         sys.exit(1)
     try:
-        os.write(fd, token.encode())
+        os.write(fd, _lock_record_text(PublicationRecord(generation)).encode())
     finally:
         os.close(fd)
+    return generation
 
 
 # ── subcommands ───────────────────────────────────────────────────────────
@@ -440,67 +963,68 @@ def _resolve_launch_files(args: argparse.Namespace) -> tuple[Path, Path]:
 def _start_locked(binary: Path, config: Path) -> None:
     """Claim the state and publish a new instance. MUST hold the guard.
 
-    The whole claim is one guarded transition: classify the recorded
-    instance → clear a stale/zombie group (pid + lock + build-info together,
-    never the pid file alone) → `O_EXCL` lock with a fresh publication token →
-    spawn → pid file → build-info. A concurrent launcher therefore can never observe a
-    half-published claim or start a duplicate, and an orphaned lock left by an
-    interrupted run is cleared together with the pid that made it orphaned.
+    One guarded transition: classify the recorded state → clear a stale / dead
+    claim (pid + lock + build-info together, never the pid pointer alone) →
+    `O_EXCL` claim carrying the generation → spawn the exec shim → publish the
+    numeric pointer → capture the child's identity → publish the complete
+    record + build-info → release execution with the ready byte.
+    A concurrent launcher therefore never observes a half-published claim, and
+    an orphaned marker from an interrupted run is cleared only when it is safe:
+    a complete record is never discarded, and an unfinished claim is never
+    cleared on the assumption that nothing ran (see `_classify_state`).
     """
-    # 1. Pre-check: a recorded pid that's still running means a real instance.
-    #    A zombie counts as exited (see `pid_running`), so a container's
-    #    unreaped corpse cannot block a fresh start.
-    if PID_FILE.exists():
-        try:
-            existing = int(PID_FILE.read_text().strip())
-        except (ValueError, OSError):
-            existing = None
-        try:
-            running = existing is not None and pid_running(existing)
-        except ProbeUnavailable as exc:
-            log(
-                "ERR",
-                f"cannot determine whether PID {existing} is still running "
-                f"({exc}); refusing to clear its state or start",
-            )
-            sys.exit(1)
-        if running:
-            log(
-                "ERR",
-                f"test-env already running with PID {existing}. "
-                "Run `python3 scripts/test-env.py stop` first "
-                "(or `just test-env-stop`).",
-            )
-            sys.exit(1)
+    # 1. Pre-check: only a *verified* identity counts as a running instance.
+    #    A dead claim is cleared as one group; anything that cannot be verified
+    #    (legacy pointer, unfinished publication, unreadable probe, disagreeing
+    #    artifacts) fails closed — no clearing, no spawn.
+    state = _classify_state()
+    if state.status == STATE_OURS:
+        log(
+            "ERR",
+            f"test-env already running with PID {state.pid}. "
+            "Run `python3 scripts/test-env.py stop` first "
+            "(or `just test-env-stop`).",
+        )
+        sys.exit(1)
+    if state.status in UNVERIFIABLE:
+        _fail_closed(state)
+    if state.status == STATE_GONE:
         log("SYS", "previous pid file was stale; clearing")
         _cancel_claim()
     elif LOCK_FILE.exists() or BUILD_INFO.exists():
-        # A lock / build-info without a pid is orphaned: under the guard no
-        # cooperating launcher is mid-publication. Clear the whole group so
+        # A legacy lock / build-info without a pid is orphaned: under the guard
+        # no cooperating launcher is mid-publication. Clear the whole group so
         # the O_EXCL claim below cannot collide with a corpse of the previous
         # run.
         log("SYS", "orphaned lock/build-info without a pid; clearing")
         _cancel_claim()
 
-    # 2. Atomic claim (O_EXCL) — unreachable under the guard unless a
-    #    non-cooperating writer created the marker.
-    _acquire_lock()
+    # 2. Atomic claim (O_EXCL) carrying the publication generation.
+    generation = _acquire_lock()
 
+    proc: Optional[subprocess.Popen] = None
+    read_fd: Optional[int] = None
+    write_fd: Optional[int] = None
+    stderr_handle = None
     try:
-        # 3. Spawn detached. The sag binary writes its own logs to
-        #    daily-rotating files under `logs/` via tracing-appender;
-        #    we redirect stdout to DEVNULL so the launcher does
-        #    not interfere with file-based logging. stderr is captured
-        #    to `.test-env/stderr.log` (truncated on each start) so
-        #    panics / non-tracing errors are never silently lost.
-        #    start_new_session=True puts sag in its own process group
-        #    so SIGTERM targets only sag. `close_fds=True` (the POSIX
-        #    default, made explicit) keeps the child from inheriting the
-        #    guard fd — otherwise it would keep the flock alive after this
-        #    process released it.
+        # 3. Spawn the exec shim (NOT the binary): it blocks on the read end of
+        #    the pipe and `execv`s the binary only when the ready byte arrives.
+        #    `pass_fds` hands that fd over (no `preexec_fn`); `close_fds` keeps
+        #    the guard fd out of the child (otherwise it would keep the flock
+        #    alive after this process released it); `start_new_session` puts the
+        #    future gateway in its own process group so SIGTERM targets only it.
+        #    stdout is DEVNULL (the binary logs to files via tracing-appender),
+        #    stderr is captured so panics / non-tracing errors leave a trace.
+        read_fd, write_fd = os.pipe()
         stderr_handle = open(STDERR_LOG, "w")
         proc = subprocess.Popen(
-            [str(binary), str(config)],
+            [
+                sys.executable,
+                str(WRAPPER_SCRIPT),
+                str(read_fd),
+                str(binary),
+                str(config),
+            ],
             cwd=PROJECT_ROOT,
             env=child_env(),
             stdout=subprocess.DEVNULL,
@@ -508,41 +1032,108 @@ def _start_locked(binary: Path, config: Path) -> None:
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
+            pass_fds=(read_fd,),
         )
+        # The child owns the read end now; the parent must not keep a copy.
+        os.close(read_fd)
+        read_fd = None
 
-        # 4. Write the canonical pointer (pid file) FIRST. After this point,
-        #    `stop` and `status` will see sag as "real". build-info.json is
-        #    metadata; partial-write here would still leave pid_file pointing
-        #    at the live process. The generation that gates cleanup is the
-        #    lock marker's token (written by `_acquire_lock` above), never
-        #    filesystem metadata.
-        PID_FILE.write_text(str(proc.pid))
-        # Close the parent's copy of the stderr fd; the child keeps its own,
-        #    so the file remains writable by the sag process.
-        stderr_handle.close()
+        # 4. Publish the numeric pointer EARLY: if the identity below cannot be
+        #    captured *and* the child cannot be confirmed reaped, the unfinished
+        #    claim must still name the pid so a later command can verify it
+        #    instead of clearing an orphan it cannot see.
+        _write_pid_number(proc.pid)
 
-        # 5. Now write build-info.json with the pid resolved.
+        # 5. Capture the identity while the child is still the shim. An exec
+        #    does not change the pid's incarnation (`/proc` start time / `ps`
+        #    lstart), so the recorded identity stays valid for the gateway that
+        #    the very same pid becomes below.
+        try:
+            identity = _capture_publication_identity(proc.pid)
+        except ProbeUnavailable as exc:
+            raise StartFailed(
+                f"cannot record PID {proc.pid}'s identity ({exc}); refusing to "
+                "release an instance that no later command could verify"
+            ) from exc
+        if identity is None:
+            raise StartFailed(
+                f"PID {proc.pid} exited during the handshake (see {STDERR_LOG});"
+                " nothing to publish"
+            )
+
+        # 6. Publish the record that binds generation + pid + incarnation, then
+        #    build-info. Between the pointer and the record the state is an
+        #    *unconfirmed claim*: a later command can only verify the pid's
+        #    absence (never signal it), because the ready byte below has not been
+        #    sent yet.
+        _write_publication_record(
+            PublicationRecord(generation, identity.pid, identity)
+        )
         info = {
-            "pid": proc.pid,
+            "pid": identity.pid,
             "started_at": now_rfc3339(),
             "binary_path": str(binary.resolve()),
             "binary_mtime": file_mtime_rfc3339(binary),
             "binary_size_bytes": binary.stat().st_size,
             "config_path": str(config.resolve()),
             "config_mtime": file_mtime_rfc3339(config),
+            "identity_source": identity.source,
+            "identity_token": identity.token,
         }
         BUILD_INFO.write_text(json.dumps(info, indent=2))
 
-        log("OK", f"test-env launched: PID {proc.pid}")
-        log("SYS", f"binary: {binary}")
-        log("SYS", f"config: {config}")
-        log("SYS", f"logs:   {LOGS_DIR}/sag.log.DATE (daily rotating)")
-        log("SYS", f"stderr: {STDERR_LOG}")
-        log("SYS", f"info:   {BUILD_INFO}")
-    except Exception:
-        log("ERR", "start failed; cleaning up lock / pid / build-info")
-        _cancel_claim()
+        # 7. COMMIT POINT: the ready byte is irreversible. Every artifact the
+        #    instance needs is on disk, so from here on it is a published,
+        #    running gateway — no later failure (a closed stdout, a log write,
+        #    a close()) may reap it or clear its state.
+        _release_child(write_fd)
+        write_fd = None
+    except Exception as exc:
+        # Publication failed, so the ready byte was never sent: the child is
+        # still the shim, which exits on pipe EOF. Reap it and only then clear
+        # the claim; a child we cannot confirm gone keeps the state.
+        if read_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(read_fd)
+            read_fd = None
+        reaped = _abort_spawn(proc, write_fd)
+        write_fd = None
+        with contextlib.suppress(OSError):
+            if stderr_handle is not None:
+                stderr_handle.close()
+        # A closed stdout must not swallow the exit code of a failed start
+        # (nor turn it into the interpreter's 120).
+        if reaped:
+            log_quiet("ERR", f"start failed: {exc}\n       child reaped; claim cleared")
+        else:
+            log_quiet(
+                "ERR",
+                f"start failed: {exc}\n       the spawned child could not be "
+                "confirmed reaped; state kept — inspect `ps` and `.test-env/`",
+            )
+        if reaped:
+            _cancel_claim()
+        if isinstance(exc, StartFailed):
+            sys.exit(1)
         raise
+
+    # ── committed: only best-effort tidying from here on ──────────────────
+    # A broken stdout (a `flush()` on a closed pipe) must never be mistaken for
+    # a failed publication: the gateway is already exec'd and published.
+    with contextlib.suppress(OSError):
+        if stderr_handle is not None:
+            # Close the parent's copy of the stderr fd; the child keeps its own,
+            # so the file remains writable by the sag process.
+            stderr_handle.close()
+    for tag, msg in (
+        ("OK", f"test-env launched: PID {identity.pid}"),
+        ("SYS", f"binary: {binary}"),
+        ("SYS", f"config: {config}"),
+        ("SYS", f"logs:   {LOGS_DIR}/sag.log.DATE (daily rotating)"),
+        ("SYS", f"stderr: {STDERR_LOG}"),
+        ("SYS", f"info:   {BUILD_INFO}"),
+    ):
+        log_quiet(tag, msg)
 
 
 class ObservedInstance(NamedTuple):
@@ -550,10 +1141,12 @@ class ObservedInstance(NamedTuple):
 
     The two halves are deliberately independent:
 
-    - `identity` — the OS-level pid *incarnation* (see [`ProcessIdentity`]).
-      Gates polling and signalling only. A pid reused by an unrelated process
-      makes it mismatch, which means "our process exited", never "a newer
-      instance exists".
+    - `identity` — the OS-level pid *incarnation* (see [`ProcessIdentity`]),
+      taken from the identity persisted at publication and re-probed through
+      its pinned source (see [`_classify_state`]) — never captured lazily by
+      this command. Gates polling and signalling only. A pid reused by an
+      unrelated process makes it mismatch, which means "our process exited",
+      never "a newer instance exists".
     - `generation` — the launcher's own publication token (see
       [`_state_generation`]). Gates cleanup and publication only, so state that
       was republished by a concurrent `start` / `restart` is never removed.
@@ -565,10 +1158,10 @@ class ObservedInstance(NamedTuple):
 
 
 def _read_recorded_pid() -> Optional[int]:
-    """Parse `.test-env/pid`; `None` when it is missing or unparsable."""
+    """Numeric pointer from `.test-env/pid`; `None` when absent or unparsable."""
     try:
-        return int(PID_FILE.read_text().strip())
-    except (OSError, ValueError):
+        return _read_pid_number()
+    except StateInvalid:
         return None
 
 
@@ -576,23 +1169,24 @@ def _state_generation() -> Optional[str]:
     """Publication token of the current ownership generation.
 
     `_acquire_lock` writes a fresh UUID into the `lock` marker on every claim,
-    so the marker's content *is* the generation — unique per publication and
+    so the marker's record *is* the generation — unique per publication and
     independent of filesystem metadata (inodes are recyclable, so an inode is
     not a publication identity). Returns:
 
-    - the token string while an instance owns the state;
+    - the generation string while an instance owns the state (claim or complete
+      record alike);
     - `None` when there is no lock marker (the generation was released);
-    - `""` for a legacy marker written before tokens existed.
+    - `""` for a legacy marker written before records existed (or a marker we
+      cannot read, which `_classify_state` refuses as `invalid` anyway).
 
     Read under the guard, so it cannot change between this check and the
     cleanup / publication it authorises.
     """
     try:
-        return LOCK_FILE.read_text().strip()
-    except FileNotFoundError:
-        return None
-    except OSError:
+        record = _read_lock_record()
+    except StateInvalid:
         return ""
+    return None if record is None else record.generation
 
 
 def _state_is_ours(target: ObservedInstance) -> bool:
@@ -614,64 +1208,205 @@ def _state_is_ours(target: ObservedInstance) -> bool:
     return not current and _read_recorded_pid() == target.identity.pid
 
 
-def _observed_target(allow_missing: bool) -> Optional[ObservedInstance]:
-    """Resolve the recorded instance to a live process identity.
+# ── classification of the recorded state ────────────────────────────────
+# Statuses returned by `_classify_state`; every entry point branches on them
+# instead of re-deriving "is it ours?" from the raw files.
+STATE_ABSENT = "absent"  # no pointer and no record
+STATE_OURS = "ours"  # complete record verified against the live pid
+STATE_GONE = "gone"  # recorded incarnation confirmed exited (or its pid reused)
+STATE_LEGACY = "legacy"  # alive, but no identity recorded (pre-record state)
+STATE_UNPUBLISHED = "unpublished"  # claim, no pointer: cannot prove nothing ran
+STATE_UNCONFIRMED = "unconfirmed"  # claim + pointer: unverified shim, never signal
+STATE_DANGLING = "dangling"  # complete record without the canonical pointer
+STATE_UNKNOWN = "unknown"  # identity source could not answer
+STATE_INVALID = "invalid"  # pointer / record unusable or disagreeing
 
-    MUST be called under the guard. Returns `None` — after clearing the
-    ownership group when it is stale — when there is nothing to stop: no pid
-    file (an orphaned lock/build-info is cleared too), an unparsable pid file,
-    or a recorded pid that no longer runs (exited / zombie). Exits 1 with an
-    actionable error when the identity source cannot answer: "unknown" must
-    never be acted on as "gone" (no signal, no cleanup).
+# Statuses that must never be acted on: no signal, no cleanup, no spawn.
+UNVERIFIABLE = (
+    STATE_UNPUBLISHED,
+    STATE_LEGACY,
+    STATE_UNCONFIRMED,
+    STATE_UNKNOWN,
+    STATE_INVALID,
+    STATE_DANGLING,
+)
 
-    Both halves of the captured [`ObservedInstance`] are taken here, once:
-    `identity` scopes every later wait / signal / force stop, `generation`
-    scopes cleanup and publication. A stale pid file from an arbitrary legacy
-    invocation has no recorded identity, so a number that was reused before
-    this capture cannot be told apart from a real instance — `stop` would
-    signal it (documented limit; nothing can fix the absence of an original
-    identity).
+
+class RecordedState(NamedTuple):
+    """Verified classification of the recorded state plus the probe outcome."""
+
+    status: str
+    pid: Optional[int] = None
+    identity: Optional[ProcessIdentity] = None
+    detail: str = ""
+
+
+def _classify_state() -> RecordedState:
+    """Verify the recorded state before any command acts on it.
+
+    The recorded identity is the only thing that separates "the gateway this
+    launcher published" from "an unrelated process that inherited the pid", so
+    it is compared FIRST — through the source it was recorded with, never a
+    fresh capture (which could even pick a different source and turn a live
+    instance into a spurious mismatch, or bless a reused pid as ours).
+
+    Read-only, so no guard is required: it never removes anything. Callers that
+    then mutate state MUST hold [`_ownership_guard`].
     """
-    if not PID_FILE.exists():
+    try:
+        pid = _read_pid_number()
+        record = _read_lock_record()
+    except StateInvalid as exc:
+        return RecordedState(STATE_INVALID, detail=str(exc))
+    if record is not None and record.pid is not None:
+        # Complete record: the identity was pinned before execution was
+        # released, so it is the authoritative description of the instance.
+        if pid is None:
+            return RecordedState(STATE_DANGLING, record.pid, record.identity)
+        if pid != record.pid:
+            return RecordedState(
+                STATE_INVALID,
+                pid,
+                record.identity,
+                f"pid file says {pid}, lock record says {record.pid}",
+            )
+        try:
+            current = _probe_identity(record.identity)
+        except ProbeUnavailable as exc:
+            return RecordedState(STATE_UNKNOWN, pid, record.identity, str(exc))
+        if current != record.identity.token:
+            # Gone *or* the number was reused: either way the instance we
+            # published has exited (it cannot be alive *and* another incarnation).
+            return RecordedState(STATE_GONE, pid, record.identity)
+        return RecordedState(STATE_OURS, pid, record.identity)
+    if record is not None and not record.legacy:
+        # Claim record (`pid: null`): publication never completed. Without a
+        # pointer we cannot *prove* that nothing was spawned (the pointer write
+        # can itself have failed, e.g. ENOSPC, after the spawn), so the claim is
+        # never cleared on an assumption — a later command fails closed. With a
+        # pointer the pid may be an unconfirmed exec shim, released only once its
+        # absence is confirmed (and never signalled: a bare pointer is not an
+        # identity).
+        if pid is None:
+            return RecordedState(STATE_UNPUBLISHED)
+        try:
+            alive = pid_running(pid)
+        except ProbeUnavailable as exc:
+            return RecordedState(STATE_UNCONFIRMED, pid, detail=str(exc))
+        if alive:
+            return RecordedState(STATE_UNCONFIRMED, pid)
+        return RecordedState(STATE_GONE, pid)
+    if pid is None:
+        return RecordedState(STATE_ABSENT)
+    # No identity recorded (a pre-record marker, or a pointer with no marker at
+    # all): liveness is knowable, the incarnation is not.
+    try:
+        alive = pid_running(pid)
+    except ProbeUnavailable as exc:
+        return RecordedState(STATE_UNKNOWN, pid, detail=str(exc))
+    return RecordedState(STATE_LEGACY, pid) if alive else RecordedState(STATE_GONE, pid)
+
+
+def _fail_closed(state: RecordedState) -> NoReturn:
+    """Refuse to act on a state that cannot be verified; keep it and exit 1."""
+    if state.status == STATE_LEGACY:
+        reason = (
+            f"`.test-env` records PID {state.pid} without a persisted process "
+            "identity (state written before identities were recorded in `lock`)"
+        )
+    elif state.status == STATE_UNKNOWN:
+        reason = f"cannot verify PID {state.pid}: {state.detail}"
+    elif state.status == STATE_DANGLING:
+        reason = (
+            "`.test-env/lock` holds a complete publication record but "
+            "`.test-env/pid` is missing"
+        )
+    elif state.status == STATE_UNCONFIRMED:
+        reason = (
+            f"`.test-env/pid` names PID {state.pid} but its publication never "
+            "completed (no identity was recorded), so the process may be the "
+            "unreaped exec shim of an interrupted start"
+        )
+    elif state.status == STATE_UNPUBLISHED:
+        reason = (
+            "`.test-env/lock` holds a publication claim without a pid pointer, "
+            "so an interrupted start may have spawned an exec shim that could "
+            "not be recorded (a pointer write failure looks the same as a crash "
+            "before the spawn)"
+        )
+    else:
+        reason = f"`.test-env` state is unusable: {state.detail}"
+    log_quiet("ERR", f"{reason}\n       refusing to signal, clear or adopt it (state kept)")
+    if state.status == STATE_UNPUBLISHED:
+        log_quiet(
+            "SYS",
+            "confirm nothing is left running (`ps -ef | grep test_env_exec`), then "
+            "remove the unconfirmed state by hand: "
+            "`rm .test-env/{lock,pid,build-info.json}` — the in-process abort of a "
+            "start that *did* confirm the child's exit clears it automatically",
+        )
+    if state.pid is not None:
+        log_quiet(
+            "SYS",
+            f"verify by hand (`ps -o pid,lstart,stat,command -p {state.pid}`); "
+            "stop the gateway yourself, then re-run `just test-env status` — "
+            "once the process is confirmed gone its state is released normally",
+        )
+    else:
+        log_quiet(
+            "SYS",
+            "inspect `.test-env/{pid,lock,build-info.json}` by hand, then "
+            "re-run `just test-env status`",
+        )
+    sys.exit(1)
+
+
+def _observed_target(allow_missing: bool) -> Optional[ObservedInstance]:
+    """Resolve the recorded instance to a *verified* live identity.
+
+    MUST be called under the guard. Returns `None` — after releasing a claim
+    whose incarnation is confirmed gone, or one whose publication never
+    completed — when there is nothing to stop: no pointer (an orphaned
+    lock/build-info is cleared too), an interrupted publication, or a recorded
+    instance that has exited (confirmed absent / zombie / its pid reused since
+    publication).
+
+    The observation is anchored on the identity recorded at publication time
+    (see [`_classify_state`]) and re-probed through the source it was recorded
+    with, so a pid reused in between reads as "our process exited" (release the
+    claim, never signal the stranger) while an unreadable probe is "unknown",
+    not "gone".
+
+    Exits 1, leaving everything untouched, when the state cannot be verified: a
+    probe that cannot answer, a legacy pointer without a recorded identity, or a
+    state whose artifacts disagree. Such a state is never adopted — capturing an
+    identity now would bless whatever currently wears the number as if it were
+    the gateway.
+    """
+    state = _classify_state()
+    if state.status == STATE_ABSENT:
         if not allow_missing:
             log("ERR", "no pid file - nothing to stop")
             sys.exit(1)
-        # A lock without a pid is always orphaned (the pid is the canonical
+        # A legacy lock without a pid is orphaned (the pid is the canonical
         # pointer). Clear stale lock/build-info so the next `start` isn't
-        # blocked by a leftover lock from an interrupted run.
+        # blocked by a leftover marker from an interrupted run.
         if LOCK_FILE.exists() or BUILD_INFO.exists():
             log("SYS", "no pid file; clearing orphaned lock/build-info")
             _cancel_claim()
         else:
             log("SYS", "no pid file - nothing to stop (continuing)")
         return None
-
-    try:
-        pid = int(PID_FILE.read_text().strip())
-    except (ValueError, OSError) as exc:
-        log("ERR", f"corrupt pid file: {exc}")
-        _cancel_claim()
-        if not allow_missing:
-            sys.exit(1)
-        return None
-
-    try:
-        identity = _capture_identity(pid)
-    except ProbeUnavailable as exc:
-        # Unknown, not "gone": refuse to signal or delete anything.
-        log(
-            "ERR",
-            f"cannot determine whether PID {pid} is running ({exc}); "
-            "refusing to touch its state",
-        )
-        sys.exit(1)
-    if identity is None:
-        log("SYS", f"PID {pid} not running — clearing stale state")
+    if state.status in UNVERIFIABLE:
+        _fail_closed(state)
+    if state.status == STATE_GONE:
+        log("SYS", f"PID {state.pid} not running — clearing stale state")
         _cancel_claim()
         return None
-    # No lock marker (pid-only state) or a legacy marker ⇒ `None` / `""`;
-    # `_state_is_ours` then degrades to the numeric pointer.
-    return ObservedInstance(identity, _state_generation())
+    assert state.identity is not None  # STATE_OURS
+    # `generation` scopes cleanup; it is read under the guard, so no cooperating
+    # launcher can republish between this snapshot and the cleanup it authorises.
+    return ObservedInstance(state.identity, _state_generation())
 
 
 def _send_signal(identity: ProcessIdentity, sig: int) -> bool:
@@ -769,7 +1504,7 @@ def cmd_stop(
 
     pid = target.identity.pid
     if _wait_for_exit(target.identity, time.monotonic() + SIGTERM_GRACE_SECS):
-        log("OK", f"PID {pid} exited gracefully")
+        log_quiet("OK", f"PID {pid} exited gracefully")
         with _ownership_guard():
             _release_if_ours(target)
         return
@@ -795,11 +1530,30 @@ def cmd_stop(
             )
             sys.exit(1)
 
-    # SIGKILL is uninterceptible, but allow the kernel a moment to reap.
-    time.sleep(0.5)
+    # SIGKILL is uninterceptible, but the kernel still has to reap it: confirm
+    # the incarnation is really gone before releasing the claim, so automation
+    # never reads "stopped" for a process that is still there.
+    try:
+        confirmed = _confirm_exit(
+            target.identity, time.monotonic() + SIGKILL_CONFIRM_SECS
+        )
+    except ProbeUnavailable as exc:
+        log(
+            "ERR",
+            f"cannot confirm PID {pid} exited after SIGKILL ({exc}); "
+            "refusing to release its state",
+        )
+        sys.exit(1)
+    if not confirmed:
+        log(
+            "ERR",
+            f"PID {pid} still alive {SIGKILL_CONFIRM_SECS}s after SIGKILL; "
+            "refusing to release its state",
+        )
+        sys.exit(1)
     with _ownership_guard():
         if _release_if_ours(target):
-            log("OK", f"PID {pid} stopped")
+            log_quiet("OK", f"PID {pid} stopped")
 
 
 def _cleanup_state() -> None:
@@ -822,12 +1576,12 @@ def _release_if_ours(target: ObservedInstance) -> bool:
     """Clean the ownership group only while it still belongs to the observation.
 
     MUST be called under the guard. `_state_is_ours` is the single ownership
-    predicate, so a **PID-only (legacy) claim** — no `lock` marker at all, but
-    the pid file still records the process we observed — is cleaned like any
-    other generation; otherwise `stop` would terminate the gateway and leave
-    its canonical pointer behind. Returns False, leaving the group untouched,
-    when a newer publication owns it (so a concurrent `start` / `restart`
-    keeps its instance).
+    predicate; its tokenless degradation also covers state that carries a
+    persisted identity but no publication generation (a manually rewritten
+    marker), so `stop` never leaves the canonical pointer of the instance it
+    terminated behind. Returns False, leaving the group untouched, when a newer
+    publication owns it (so a concurrent `start` / `restart` keeps its
+    instance).
     """
     if _state_is_ours(target):
         _cancel_claim()
@@ -925,7 +1679,7 @@ def cmd_restart(args: argparse.Namespace) -> None:
                 _cancel_claim()
             log("SYS", "restart: starting fresh instance")
             _start_locked(binary, config)
-        log("OK", f"PID {pid} exited before start")
+        log_quiet("OK", f"PID {pid} exited before start")
         return
 
     # Nothing was draining (no state, or the observed process was already
@@ -936,22 +1690,49 @@ def cmd_restart(args: argparse.Namespace) -> None:
 
 
 def cmd_status(_args: Optional[argparse.Namespace] = None) -> None:
-    # 1. pid file is the canonical pointer; missing means no instance.
-    if not PID_FILE.exists():
+    # 1. The recorded state is classified before anything is reported, so a
+    #    reused pid (or an unverifiable legacy pointer) is never presented as a
+    #    healthy instance.
+    recorded = _classify_state()
+    if recorded.status == STATE_ABSENT:
         log("ERR", "no test-env state (`.test-env/pid` missing)")
         sys.exit(1)
-
-    try:
-        pid = int(PID_FILE.read_text().strip())
-    except (ValueError, OSError) as exc:
-        log("ERR", f"corrupt pid file: {exc}")
+    if recorded.status == STATE_INVALID:
+        log("ERR", f"corrupt test-env state: {recorded.detail}")
+        sys.exit(1)
+    if recorded.status == STATE_UNPUBLISHED:
+        log(
+            "ERR",
+            "`.test-env/lock` holds a publication claim without a pid pointer; "
+            "an interrupted start may have spawned an unrecorded exec shim — "
+            "confirm nothing runs (`ps -ef | grep test_env_exec`) and remove "
+            "`.test-env/{lock,pid,build-info.json}` by hand",
+        )
+        sys.exit(1)
+    if recorded.status == STATE_DANGLING:
+        log(
+            "ERR",
+            "`.test-env/lock` holds a complete publication record but "
+            "`.test-env/pid` is missing; inspect by hand",
+        )
         sys.exit(1)
 
-    try:
-        state = "alive" if pid_running(pid) else "DEAD"
-    except ProbeUnavailable as exc:
-        # Read-only report: never guess, and never fail the whole status read.
-        state = f"unknown ({exc})"
+    pid = recorded.pid
+    # Read-only report: never guess, and never fail the whole status read on an
+    # unanswerable probe — but say plainly what could not be verified.
+    state = {
+        STATE_OURS: "alive (identity verified)",
+        STATE_GONE: "DEAD (recorded identity confirms it exited)",
+        STATE_LEGACY: (
+            "alive, but no recorded identity (unverifiable — a reused pid "
+            "cannot be told apart from the gateway; verify by hand)"
+        ),
+        STATE_UNCONFIRMED: (
+            "unknown (publication never completed; the recorded pid may be an "
+            "unreaped exec shim — verify by hand)"
+        ),
+        STATE_UNKNOWN: f"unknown ({recorded.detail})",
+    }[recorded.status]
 
     # 2. build-info.json is best-effort metadata. Treat missing/unreadable
     #    as "partial state" rather than failing the whole status read.
@@ -963,7 +1744,14 @@ def cmd_status(_args: Optional[argparse.Namespace] = None) -> None:
             pass
 
     print("== test-env status ==")
-    print(f"PID:        {pid}  ({state})")
+    print(f"PID:        {pid if pid is not None else '(none)'}  ({state})")
+    if recorded.identity is not None:
+        print(f"Identity:   {recorded.identity.token}  ({recorded.identity.source})")
+    else:
+        print(
+            "Identity:   (not recorded — state written before identities were "
+            "recorded in `lock`)"
+        )
 
     if info is None:
         print("(build-info.json unavailable — partial state)")

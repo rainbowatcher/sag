@@ -114,6 +114,11 @@ SAG UI（`sag-ui/`）是一个单页应用，通过 HTTP 调用 SAG 管理 API�
   - 需要保存时先显示**就地**的显式确认（上下文标题 + 说明 + 取消 / 「保存并继续」），不保存、不发请求；确认后提示先消失，再走与该表单页脚按钮**完全相同**的校验与保存（编辑表单在模型 tab 上同样要跑 `ApisEditor` 校验并保留 API 草稿）；保存成功后才打开既有的路由确认弹框，用保存成功的名称与所选模型预填路由名，用户最终确认后才会 `POST /api/routes`
   - 就地确认只对仍然存在的候选有效：被提示的模型从行内删除或经 combobox 取消勾选时，提示当场消失；确认时再复核一次勾选集合，父表单也复核一次，因此「先删掉再确认」「同一 tick 删除 + 确认」都不会保存或建路由。空 allowlist 只表示后端不限制，不得据此为一个已删除的候选建路由
   - 保存期间锁定会改变目标的控件：两个表单在 `adding` / `saving` 期间禁用模型输入、添加 / 删除 / 快捷路由按钮与 combobox（combobox 的 `disabled` 是完整契约：徽标移除按钮不可聚焦 / 不可点击、已打开的弹层立即关闭且选项拒绝选择，两层表单还会在 `update:enabledModels` 边界用 `adding` / `saving` 丢弃同一 tick 到达的更新）；发出的名称与模型列表在 `await` 前取快照（编辑表单未改动时用持久化列表的副本），payload 与保存后的资格复判都用这份快照，刷新列表不会改变本次判定
+  - 保存期间锁定**全部**草稿入口（**此口径已由 0019 扩展**：原先只锁模型 tab，基础 / APIs / 高级三个面板仍可编辑且编辑被静默丢弃）：四个面板子树整体 `inert`（原生输入、嵌套的 key / KV 行编辑器、reka 触发器一并覆盖），滚动容器带 `aria-busy`；tab 条**不**在锁内，保存期间仍可切 tab 查看。锁只覆盖**请求在途**阶段（`inFlight`）：按钮禁用 / 关闭守卫 / 双击重入仍由 `adding` / `saving` 管，但校验失败的提交不得让面板处于 `inert`——否则 `revealAndFocus` 在 `inert` 子树里 `focus()` 会被浏览器拒绝，错误字段永远聚焦不到。`ApisEditor` 另有一道写入闸（`locked` prop）：`addSection` / `removeSection` / `updateSection` / `onFallbackChange` / `onProbeBackfill` 在锁定期一律丢弃，不依赖 `inert` 是否生效
+  - 校验失败的焦点必须真实：`revealAndFocus` 不能相信「元素存在」这类返回值，必须校验真实 `document.activeElement`（落在目标面板内且不是面板本身），被拒时回退到常显的 `role=alert` 横幅；超时 / 缺 key / `base_url` / 高级 JSON / 名称五类失败各有可聚焦目标
+  - 异步回填在锁定期丢弃：`ProtocolProbePanel` 不自动回填，回填只由「回填 N 个协议」按钮 emit；该 emit 在父表单 `await` 期间到达时由 `ApisEditor` 的写入闸丢掉，不得改写已快照的 `apis` 草稿
+  - 失败解锁保留草稿：写请求失败（校验 / 4xx / 5xx / 网络）落地后 `inert` 与 `aria-busy` 全部恢复，名称 / 超时 / key / `base_url` / header / strip_fields / 草稿模型逐项保留且可继续编辑；桌面 Dialog 与 375px 抽屉同一口径
+  - 待定路由 POST 期间名称输入禁用且同一 tick 的写入被丢弃（0019）：`QuickRouteDialog` 的名称输入 `disabled` 随 `creatingRoute`，`@input` 走 `applyRouteNameInput`（锁定期返回原值），且输入框是**完全受控的原生 `<input>`**（`:value` + `@input`，class 镜像 `ui/input/Input.vue`）：被拒时原生值同步回退，草稿 / DOM / payload 始终同一个字符串；因此确认后即使有击键（含输入法提交）到达，已发出的 `POST /api/routes`、弹框显示的名称与失败重试的名称都一致，被丢弃的文本也不会在后续编辑中复活
   - 待定保存与待定路由都独占自己的弹框：桌面 Escape / 遮罩 / 关闭图标、移动端抽屉拖拽 / 遮罩 / Escape 在请求进行中一律不关闭（`finally` 后恢复）；失败落地时弹框、草稿与错误仍在，401 仍走 `handle401()`
   - 保存失败（校验 / 4xx / 5xx / 网络）保留原表单、草稿与错误，不建路由；401 沿用既有 `handle401()` 边界
   - 保存成功但路由失败：停留在路由确认弹框、保留已填名称，重试只重发路由请求，不再保存 provider
@@ -324,6 +329,7 @@ UI 本身无独立配置文件。构建时通过 Vite 环境变量注入 API bas
 
 ## 变更记录
 
+- [0019 供应商表单保存期间锁定全部草稿入口与快捷路由名称锁](changes/0019-provider-draft-lock-and-quick-route-name.md)
 - [0018 模型快捷建路由：未保存 Provider 的「保存并继续」与保存后继续确认](changes/0018-model-quick-route-save-and-continue.md)
 - [0017 新建供应商弹框：全 tab 校验、错误定位与保存中的关闭守卫](changes/0017-provider-add-form-validation-and-dismissal.md)
 - [0016 Route 表单支持 `systemone` pipeline](changes/0016-route-systemone-pipeline.md)

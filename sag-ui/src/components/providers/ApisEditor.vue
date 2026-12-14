@@ -43,6 +43,12 @@ const props = defineProps<{
    * still turns valid text such as `1e3` into `1000`.
    */
   rawTimeoutInputs?: boolean
+  /**
+   * A save in flight owns the catalog. The probe panel can be mid-request when
+   * the save starts, so its backfill result must not rewrite the draft the
+   * payload was snapshotted from (the visible controls are already inert).
+   */
+  locked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -167,6 +173,9 @@ const sectionHeaders = computed<Partial<Record<ProtocolApiKind, Record<string, s
 })
 
 function onProbeBackfill(items: { protocol: ProtocolApiKind; base_url: string }[]) {
+  // Async write boundary: the probe was fired before the lock landed, so a
+  // late result must be dropped instead of mutating a save's snapshot.
+  if (draftLocked()) return
   for (const { protocol, base_url } of items) {
     const existing = sections.value.find((d) => d.kind === protocol)
     if (existing) {
@@ -182,7 +191,18 @@ function onProbeBackfill(items: { protocol: ProtocolApiKind; base_url: string }[
 
 const newKind = ref<ApiKind | "">("")
 
+/**
+ * A save in flight owns the catalog: its payload is already snapshotted, so
+ * every draft write is dropped — synchronous handlers included. The forms also
+ * make the panels `inert` (user input never arrives), this guard keeps the
+ * invariant independent of how the event reached the handler.
+ */
+function draftLocked(): boolean {
+  return props.locked === true
+}
+
 function addSection() {
+  if (draftLocked()) return
   const kind = newKind.value
   if (!kind) return
   sections.value.push(draftFrom(kind))
@@ -191,6 +211,7 @@ function addSection() {
 }
 
 function removeSection(uid: number) {
+  if (draftLocked()) return
   sections.value = sections.value.filter((d) => d.uid !== uid)
   emitAll()
 }
@@ -202,6 +223,7 @@ const radioGroupValue = computed<ApiKind | undefined>(() => {
 })
 
 function onFallbackChange(v: unknown) {
+  if (draftLocked()) return
   if (protocolKeys.value.length <= 1) return
   const kind = (v as ApiKind) ?? null
   if (!kind || !PROTOCOL_KINDS.has(kind)) return
@@ -210,6 +232,7 @@ function onFallbackChange(v: unknown) {
 }
 
 function updateSection(uid: number, patch: Partial<ApiDraft>) {
+  if (draftLocked()) return
   const idx = sections.value.findIndex((d) => d.uid === uid)
   if (idx === -1) return
   sections.value[idx] = { ...sections.value[idx], ...patch }

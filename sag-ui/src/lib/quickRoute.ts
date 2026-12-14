@@ -53,3 +53,15 @@ export function routeNeedsProviderSave(
 export function defaultRouteName(provider: string, model: string): string {
   return provider ? `${provider}/${model}` : model
 }
+
+/**
+ * Draft value for the route-name input.
+ *
+ * Writes are dropped while the create POST is pending: `disabled` only lands on
+ * the next render, so a same-tick keystroke would otherwise rewrite the name the
+ * in-flight request was built from, and the dialog would show a name that does
+ * not match the route being created.
+ */
+export function applyRouteNameInput(current: string, incoming: string, creating: boolean): string {
+  return creating ? current : incoming
+}

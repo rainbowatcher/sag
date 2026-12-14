@@ -58,8 +58,10 @@ updated: 2026-12-14
 
 - 生产 supervisor 的强制终止时间必须大于最长在途响应，否则"不打断完整结束"无从保证；仓库不提供生产 unit（systemd / docker compose），该策略由部署方负责。
 - 仓库内的重启入口是测试轨启动器：`just test-env restart` 发 `SIGTERM` 后**无 deadline、永不 `SIGKILL`** 地等待旧进程真正退出，随后才启动新实例；`just test-env stop` 保留 5 秒 `SIGTERM` → `SIGKILL` 的应急语义（会截断在途响应）。
-- 启动器的并发契约：状态迁移由 `.test-env/guard` 上的短 `flock` 串行化（drain 等待期间不持锁，所以显式 `stop` 仍能对同一个 PID 发信号）；**清理与发布**按 launcher generation（`lock` 标记里每次占用实例时写入的新发布令牌）判定，**等待与信号**按 OS 进程身份（`/proc` start-time，macOS / BSD 用 `ps` 的 `lstart`，来源在观察开始时钉死）判定。被并发操作取代的 `restart` 以失败退出且不动新手实例；PID 在等待期间被无关进程复用时视为旧进程已退出，不跟随、不再发信号，重启继续。身份探针失败是"未知"而非"已退出"：等待重试，持续失败则 `restart` / `stop` 以可操作错误退出并保留状态（不发信号、不启动替代实例、不清理）；`stop` 的 SIGKILL 复核不可用时同样以非零退出并保留状态。`ps` 无输出且状态为正常的 0/1 时仍需 `kill(pid, 0)` 返回 `ESRCH` 才确认缺席（成功 / EPERM 均为未知），该 `kill(pid, 0)` 只作佐证、不作身份、不授权发信号；没有 `lock` 的遗留 PID-only 状态在 pid 指针仍指向被观察进程时照常被 `stop` 释放。
-- 重启仍不是零停机（旧进程退出前没有新实例），也不是"任意两次并发命令的原子事务"：没有 pidfd 时身份复核与 `kill` 是两次系统调用，`guard` 只约束协作的 launcher；遗留的裸 pid 文件没有原始身份，无法区分真实例与复用该号的无关进程（已知限制）。
+- 启动器的并发契约：状态迁移由 `.test-env/guard` 上的短 `flock` 串行化（drain 等待期间不持锁，所以显式 `stop` 仍能对同一个 PID 发信号）；**清理与发布**按 launcher generation（`lock` 记录里每次占用实例时写入的新发布令牌）判定，**等待与信号**按 OS 进程身份（`/proc` start-time，macOS / BSD 用 `ps` 的 `lstart`，来源在观察开始时钉死）判定。被并发操作取代的 `restart` 以失败退出且不动新手实例；PID 在等待期间被无关进程复用时视为旧进程已退出，不跟随、不再发信号，重启继续。身份探针失败是"未知"而非"已退出"：等待重试，持续失败则 `restart` / `stop` 以可操作错误退出并保留状态（不发信号、不启动替代实例、不清理）。
+- 启动器的身份契约：`.test-env/pid` 始终是一行裸数字（外部脚本 / `kill $(cat …)` 可用），**身份随发布持久化在 `lock` 记录里**（generation + pid + source + token 同一次原子替换）；四个子命令在做任何动作前先按该记录分类，只有"完整记录 + 指针一致 + token 匹配"才允许发信号。只有数字、没有身份记录的遗留状态在进程存活时一律拒绝（不采纳、不发信号、不清理，exit 1 提示人工核实），只有确认退出 / 僵尸才释放。`/proc/<pid>/stat` 的 ENOENT 也不再直接等于退出：需 procfs 仍可信（`self/stat` 可读）且 `kill(pid, 0)` 返回 `ESRCH` 才确认缺席（成功 / EPERM 均为未知）。`stop` 的 SIGKILL 之后必须以有界确认（2s）看到进程真正退出才释放状态，确认超时或未知一律非零退出并保留状态。**持久身份必须能区分启动周期**：proc token 带 `/proc/sys/kernel/random/boot_id` 作为唯一 boot 标签（`proc-starttime:boot:<boot_id>:<ticks>`），跨重启必然不匹配 ⇒ 视为已退出（释放死状态、绝不发信号）。**不得回退到其他 boot 来源**（如 `btime`）：换来源等于换身份方案，`boot_id` 暂时不可读时会被读成"网关已退出"并释放活实例状态；读不到 `boot_id` 一律探针未知（不产生 token）。发布前就存在的两段式 token 与 `btime:` 方案都无法验证，按不可用状态拒绝（fail closed）。
+- 启动器的发布契约：`start` 先 spawn 一个只等待 pipe 字节的 exec shim，身份在它尚未 exec 时被捕获并连同裸数字指针一起发布，**最后**才发 ready 字节让 shim 在同 pid 上 exec 网关。因此"发布成功前绝不执行"、"launcher 中途死亡时 shim 读到 EOF 即退出、不留未跟踪网关"、"发布异常必须先确认回收 shim，确认不到则保留状态并非零退出"三者成立。**ready 字节是不可逆提交点**：提交之后的任何输出 / 关闭失败都不得回收网关或清理其状态；stdout 真正断管时必须把 stdout 切到 `/dev/null`（仅真实 `flush` 失败时），成功的 `start` / `stop` / `restart` 退出码不得被解释器退出 flush 改成 120。数字 pid 指针在捕获身份之前就已写入，所以"发布失败且无法确认回收"留下的可能是 `claim + 指针`，也可能是 `claim` **无指针**（指针写入失败，如 ENOSPC，或 launcher 在写指针前退出）：两者都**不能**被下一次操作假定为"没 spawn 过 / 没网关"而在无证据的情况下清除——前者只能验证该 pid 缺席，后者无法验证，存活 / 未知一律 fail closed 并给出人工核实与手工清理步骤；只有**本次失败已确认回收**时才能就地清理。确认缺席（僵尸 / 不存在）后才释放。
+- 重启仍不是零停机（旧进程退出前没有新实例），也不是"任意两次并发命令的原子事务"：没有 pidfd 时身份复核与 `kill` 是两次系统调用，`guard` 只约束协作的 launcher。本次之前发布的裸 pid 状态没有原始身份，无法区分真实例与复用该号的无关进程：这类状态**不会被自动采纳**，升级后旧实例仍在运行时需要人工核实并自行停止（已知代价），状态只在一个确认退出之后被释放。
 
 ### 请求生命周期
 
@@ -128,3 +130,4 @@ Client → Router (auth → trace → http_log → rate_limit) → Dispatch
 - [0003 HTTP 响应压缩：SSE 防护头、UI 构建期预压缩、动态压缩层](changes/0003-http-response-compression.md)
 - [0004 内嵌 UI 静态服务：缓存分档、兜底收窄、零拷贝与 ETag](changes/0004-ui-static-cache-and-fallback.md)
 - [0005 优雅重启：连接 drain、观察流短路与无截止时间的重启](changes/0005-graceful-restart.md)
+- [0006 test-env 启动器：发布期持久化身份、exec 握手与失败保态](changes/0006-test-env-identity-and-exec-handshake.md)
