@@ -22,6 +22,15 @@
 并打印可复制执行的 push 提示。若目标 tag 已存在于本地或 origin，
 则在修改任何文件前报错退出。--dry-run / --no-commit 跳过提交与打 tag，
 只打印相应提示。脚本永不 push。不传升级段则打印 help。
+
+失败回滚: 写文件前先记录目标文件（根 Cargo.toml、Cargo.lock、npm 文件）的
+原始字节；任一步失败（写文件中途、git commit、git tag 或普通异常）时把这些
+文件恢复为原始内容，被 .gitignore 忽略的 Cargo.lock 同样恢复。tag 失败时还会
+用 CAS `update-ref` 撤销本次 release commit（仅当分支仍指向该提交且其父提交是
+原 HEAD），并把目标路径的索引条目恢复为提交前的暂存内容；不删除任何 tag，也
+不碰无关的已暂存内容或其它工作区改动。tag 子进程启动失败与 tag 非零退出走同一
+回滚路径；tag 创建成功后只剩提示输出，提示失败不回滚已发布结果。不处理并发写、
+信号与断电。
 """
 
 from __future__ import annotations
@@ -242,6 +251,77 @@ def current_branch(root: Path) -> str:
     return proc.stdout.strip() or "HEAD"
 
 
+def _head_ref(root: Path) -> str:
+    """返回 HEAD 的 ref 名：分支为 refs/heads/<name>，detached HEAD 为 HEAD。"""
+    branch = current_branch(root)
+    return "HEAD" if branch == "HEAD" else f"refs/heads/{branch}"
+
+
+def _git_stdout(root: Path, *args: str) -> str:
+    """执行只读 git 命令并返回去空白的 stdout；失败时返回空串。"""
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def _read_original(path: Path) -> bytes | None:
+    """读取文件当前字节；不存在返回 None。"""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_files(snapshot: dict[Path, bytes | None]) -> None:
+    """把脚本改过的文件恢复为运行前字节（被忽略的文件也恢复）。"""
+    for path, data in snapshot.items():
+        if data is None:
+            continue
+        try:
+            if path.read_bytes() == data:
+                continue
+            path.write_bytes(data)
+        except OSError as exc:
+            print(f"[ERR] 无法回滚 {path}: {exc}", file=sys.stderr)
+
+
+def _undo_commit(
+    root: Path,
+    ref: str,
+    old_head: str,
+    new_head: str,
+    index_state: bytes,
+) -> bool:
+    """CAS 撤销本次 release commit，并恢复目标路径提交前的索引内容。
+
+    仅当 ref 仍指向 new_head 且其父提交是 old_head 时更新 ref；不删除任何 tag。
+    """
+    parent = _git_stdout(root, "rev-parse", "--verify", f"{new_head}^")
+    if not old_head or parent != old_head:
+        print("[ERR] release commit 的父提交不是原 HEAD，未撤销提交。", file=sys.stderr)
+        return False
+    argv = ["git", "-C", str(root), "update-ref", "--no-deref", "-m", "release: rollback"]
+    proc = subprocess.run([*argv, ref, old_head, new_head], capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(
+            f"[ERR] 撤销 release commit 失败（分支已被并发修改？）:\n{proc.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return False
+    proc = subprocess.run(
+        ["git", "-C", str(root), "update-index", "-z", "--index-info"],
+        input=index_state,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        print(
+            f"[ERR] 恢复目标路径暂存内容失败:\n{proc.stderr.decode().strip()}",
+            file=sys.stderr,
+        )
+        return False
+    print(f"[INFO] 已撤销 release commit {new_head[:7]}，{ref} 回到 {old_head[:7]}")
+    return True
+
+
 def read_target_version(root: Path, npm_files: list[Path], kind: str) -> str | None:
     """只读扫描版本源，返回本次升级后的目标版本号；无可升级版本返回 None。
 
@@ -363,6 +443,25 @@ def main() -> int:
             )
             return 1
 
+    snapshot = {
+        path: _read_original(path)
+        for path in (root / "Cargo.toml", root / "Cargo.lock", *npm_files)
+    }
+    try:
+        return _release(root, npm_files, args, snapshot)
+    except Exception as exc:  # 任何中途失败都回滚已写文件
+        _restore_files(snapshot)
+        print(f"[ERR] release 失败，已尝试回滚脚本改过的文件: {exc}", file=sys.stderr)
+        return 1
+
+
+def _release(
+    root: Path,
+    npm_files: list[Path],
+    args: argparse.Namespace,
+    snapshot: dict[Path, bytes | None],
+) -> int:
+    """写入版本号、提交并打 tag；失败路径由调用方统一回滚工作树。"""
     version_map: dict[str, tuple[str, str]] = {}
     changes = []
 
@@ -462,6 +561,16 @@ def main() -> int:
         print(f"[INFO] 未创建 release commit，跳过 tag 创建: {tag}")
         return 0
 
+    # 提交前记录 ref / HEAD 与目标路径的索引内容：tag 失败时据此撤销本次提交，
+    # 只恢复这些路径的暂存内容，不碰其它已暂存或工作区变更。
+    ref = _head_ref(root)
+    old_head = _git_stdout(root, "rev-parse", "HEAD")
+    index_state = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-s", "-z", "--", *commit_files],
+        capture_output=True,
+        check=True,
+    ).stdout
+
     print(f"提交: {message}")
     print(f"  文件: {' '.join(commit_files)}")
     # `git commit -- <paths>` 只用 worktree 内容提交这些路径，
@@ -471,27 +580,49 @@ def main() -> int:
         capture_output=True,
         text=True,
     )
-    if proc.stdout:
-        print(proc.stdout.rstrip())
+    try:  # 提交摘要输出失败不得触发回滚
+        if proc.stdout:
+            print(proc.stdout.rstrip())
+    except OSError:
+        pass
     if proc.returncode != 0:
         print(f"[ERR] git commit 失败:\n{proc.stderr.strip()}", file=sys.stderr)
+        _restore_files(snapshot)
         return 1
+    new_head = _git_stdout(root, "rev-parse", "HEAD")
 
     # ── 打轻量 tag ──────────────────────────────────────────────────
-    print(f"打 tag: {tag}")
-    proc = subprocess.run(
-        ["git", "-C", str(root), "tag", tag],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        print(f"[ERR] git tag 失败:\n{proc.stderr.strip()}", file=sys.stderr)
+    try:
+        print(f"打 tag: {tag}")
+        proc = subprocess.run(
+            ["git", "-C", str(root), "tag", tag],
+            capture_output=True,
+            text=True,
+        )
+        tag_error = proc.stderr.strip() if proc.returncode != 0 else None
+    except OSError as exc:  # 启动 tag 失败与 tag 非零同一回滚路径
+        tag_error = str(exc)
+    if tag_error is not None:
+        try:  # 输出失败不得挡住回滚
+            print(f"[ERR] git tag 失败:\n{tag_error}", file=sys.stderr)
+        except OSError:
+            pass
+        if _undo_commit(root, ref, old_head, new_head, index_state):
+            _restore_files(snapshot)
+        else:
+            print(
+                "[ERR] 回滚未完成（见上方错误），工作树保持当前内容，请手动检查。",
+                file=sys.stderr,
+            )
         return 1
 
-    # 脚本永不 push，只打印可复制执行的推送提示。
-    branch = current_branch(root)
-    print(f"Release v{release_version} is ready. Push with:")
-    print(f"  git push origin {branch} {tag}")
+    # tag 创建成功即发布完成：其后的提示输出失败不得回滚已发布的 commit / tag。
+    try:
+        branch = current_branch(root)
+        print(f"Release v{release_version} is ready. Push with:")
+        print(f"  git push origin {branch} {tag}")
+    except Exception:  # 提示是 best-effort，不影响退出码
+        pass
     return 0
 
 
